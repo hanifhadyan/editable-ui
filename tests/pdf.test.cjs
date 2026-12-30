@@ -174,13 +174,28 @@ const wide = { width: 1000, height: 500 }
 const tall = { width: 500, height: 1000 }
 
 // A stand-in for pdf.js and the canvas: the real ones need a browser.
-function fakePdf(sheets, { failOpen, failPage, blobType = type => type } = {}) {
-  const log = { loads: 0, destroyed: 0, cleaned: 0, rendered: [], canvases: [], options: null }
+function fakePdf(sheets, { failOpen, failPage, cutPage, lostWorker, blobType = type => type } = {}) {
+  const log = { loads: 0, destroyed: 0, cleaned: 0, terminated: 0, rendered: [], canvases: [], options: null, workerUrl: null }
+  const listeners = {}
+  const emit = (type, event) => listeners[type]?.forEach(listener => listener(event))
+  const createWorker = url => {
+    log.workerUrl = url
+    if (lostWorker) setImmediate(() => emit('error', {}))
+    return {
+      addEventListener: (type, listener) => (listeners[type] ??= []).push(listener),
+      terminate: () => log.terminated++,
+    }
+  }
   const load = async () => {
     log.loads++
     return {
       base: 'https://site.example/pdfjs/',
       pdfjs: {
+        PDFWorker: class {
+          constructor({ port }) {
+            this.port = port
+          }
+        },
         getDocument(options) {
           log.options = options
           const pdf = {
@@ -194,15 +209,20 @@ function fakePdf(sheets, { failOpen, failPage, blobType = type => type } = {}) {
               render({ canvas, viewport }) {
                 log.rendered.push({ number, width: canvas.width, height: canvas.height, offsetX: viewport.offsetX })
                 const promise = number === failPage ? Promise.reject(new Error('bad stream')) : Promise.resolve()
+                // What the real pdf.js does when drawing fails part way: it reports the render as done.
+                if (number === cutPage) emit('message', { data: { stream: 5, reason: { message: 'bad element' } } })
+                else emit('message', { data: { stream: 4, success: true } })
                 return { promise, cancel() {} }
               },
               cleanup: () => log.cleaned++,
             }),
           }
-          const promise = failOpen
-            ? Promise.reject(Object.assign(new Error('open failed'), { name: failOpen }))
-            : Promise.resolve(pdf)
-          return { promise, destroy: async () => { log.destroyed++ } }
+          let promise = Promise.resolve(pdf)
+          if (failOpen) promise = Promise.reject(Object.assign(new Error('open failed'), { name: failOpen }))
+          if (lostWorker) promise = new Promise(() => {})
+          // A worker that never started answers nothing, not even a request to close.
+          const destroy = () => (log.destroyed++, lostWorker ? new Promise(() => {}) : Promise.resolve())
+          return { promise, destroy }
         },
       },
     }
@@ -212,7 +232,7 @@ function fakePdf(sheets, { failOpen, failPage, blobType = type => type } = {}) {
     log.canvases.push(canvas)
     return canvas
   }
-  return { log, load, createCanvas }
+  return { log, load, createCanvas, createWorker }
 }
 
 const pdfFile = (name = 'menu.pdf', body = '%PDF-1.7\n') => new File([body], name, { type: 'application/pdf' })
@@ -226,6 +246,7 @@ function convert(fake, extra = {}) {
     onProgress: () => {},
     load: fake.load,
     createCanvas: fake.createCanvas,
+    createWorker: fake.createWorker,
     ...extra,
   })
 }
@@ -289,7 +310,10 @@ test('a very tall page stays within the canvas limit of phones', async () => {
 test('pdf.js reads its data files from the site and stops at broken content', async () => {
   const fake = fakePdf([tall])
   await convert(fake)
-  const { data, ...options } = fake.log.options
+  const { data, worker, ...options } = fake.log.options
+  assert.equal(fake.log.workerUrl, 'https://site.example/pdfjs/pdf.worker.min.mjs')
+  assert.ok(worker.port)
+  assert.equal(fake.log.terminated, 1)
   assert.deepEqual(options, {
     cMapUrl: 'https://site.example/pdfjs/cmaps/',
     standardFontDataUrl: 'https://site.example/pdfjs/standard_fonts/',
@@ -315,6 +339,19 @@ test('a page that fails to render stops the conversion with its number', async (
   await assert.rejects(convert(fake), /Page 2 could not be rendered/)
   assert.equal(fake.log.rendered.length, 2)
   assert.equal(fake.log.destroyed, 1)
+})
+
+test('a page pdf.js only half drew stops the conversion, although its render succeeds', async () => {
+  const fake = fakePdf([tall, tall, tall], { cutPage: 2 })
+  await assert.rejects(convert(fake), /Page 2 could not be rendered/)
+  assert.equal(fake.log.rendered.length, 2)
+  assert.equal(fake.log.terminated, 1)
+})
+
+test('a pdf.js worker that does not load is an error, not an endless wait', async () => {
+  const fake = fakePdf([tall], { lostWorker: true })
+  await assert.rejects(convert(fake), /pdf\.js worker/)
+  assert.equal(fake.log.terminated, 1)
 })
 
 test('an abandoned conversion renders no more pages', async () => {

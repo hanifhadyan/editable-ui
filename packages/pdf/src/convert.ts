@@ -24,7 +24,6 @@ export async function loadPdfjs(pdfjsPath: string): Promise<LoadedPdfjs> {
   const url = `${base}pdf.min.mjs`
   try {
     const pdfjs: typeof PdfJs = await import(/* webpackIgnore: true */ /* @vite-ignore */ url)
-    pdfjs.GlobalWorkerOptions.workerSrc = `${base}pdf.worker.min.mjs`
     return { pdfjs, base }
   } catch (cause) {
     console.error('[editable-ui] Could not load pdf.js', cause)
@@ -42,6 +41,7 @@ export interface ConvertOptions {
   onProgress: (done: number, total: number) => void
   load: () => Promise<LoadedPdfjs>
   createCanvas?: () => HTMLCanvasElement
+  createWorker?: (url: string) => Worker
 }
 
 /** Turns every page of a PDF into an image, or throws: there is no partial result. */
@@ -54,6 +54,7 @@ export async function convertPdf({
   onProgress,
   load,
   createCanvas = () => document.createElement('canvas'),
+  createWorker = url => new Worker(url, { type: 'module' }),
 }: ConvertOptions): Promise<{ doublePages: boolean; pages: PageImage[] }> {
   if (file.size > maxBytes) {
     throw new Error(`This file is ${megabytes(file.size)}. The limit is ${megabytes(maxBytes)}.`)
@@ -64,13 +65,29 @@ export async function convertPdf({
   const { pdfjs, base } = await load()
   const data = new Uint8Array(await file.arrayBuffer())
   stopIfAborted(signal)
+
+  // When drawing fails part way, pdf.js still resolves the render with what it had. Only the
+  // worker's message says so, which is why the worker is made here and not by pdf.js.
+  let cutShort = false
+  const port = createWorker(`${base}pdf.worker.min.mjs`)
+  const workerLost = new Promise<never>((_, reject) => {
+    port.addEventListener('error', () => reject(new Error(`Could not run the pdf.js worker from ${base}.`)))
+  })
+  // Handled wherever it is raced; this keeps a late error from being reported as unhandled.
+  workerLost.catch(() => {})
+  port.addEventListener('message', ({ data }: MessageEvent) => {
+    if (data?.stream && data.reason) cutShort = true
+  })
+  const guard = <T>(work: Promise<T>) => Promise.race([work, workerLost])
+
   const task = pdfjs.getDocument({
+    worker: new pdfjs.PDFWorker({ port: port as never }),
     data,
     cMapUrl: `${base}cmaps/`,
     standardFontDataUrl: `${base}standard_fonts/`,
     wasmUrl: `${base}wasm/`,
     iccUrl: `${base}iccs/`,
-    // Without this, pdf.js leaves out what it cannot draw and the page looks finished.
+    // Makes the worker report what it cannot draw instead of leaving it out in silence.
     stopAtErrors: true,
   })
   // A destroy that fails leaves nothing for the admin to act on.
@@ -78,9 +95,9 @@ export async function convertPdf({
   signal.addEventListener('abort', destroy, { once: true })
 
   try {
-    const pdf = await task.promise.catch(cause => {
+    const pdf = await guard(task.promise.catch(cause => {
       throw openError(cause)
-    })
+    }))
     if (pdf.numPages > maxPages) {
       throw new Error(`This PDF has ${pdf.numPages} pages. The limit is ${maxPages}.`)
     }
@@ -88,7 +105,9 @@ export async function convertPdf({
     const sheets: { width: number; height: number }[] = []
     for (let number = 1; number <= pdf.numPages; number++) {
       stopIfAborted(signal)
-      const { width, height } = await onPage(number, async () => (await pdf.getPage(number)).getViewport({ scale: 1 }))
+      const { width, height } = await onPage(number, async () =>
+        (await guard(pdf.getPage(number))).getViewport({ scale: 1 })
+      )
       sheets.push({ width, height })
     }
 
@@ -100,13 +119,19 @@ export async function convertPdf({
     for (const planned of plan) {
       stopIfAborted(signal)
       const name = `${stem}-page-${String(pages.length + 1).padStart(3, '0')}`
-      pages.push(await onPage(planned.sheet + 1, () => renderPage(pdf, planned, name, signal, createCanvas())))
+      pages.push(await onPage(planned.sheet + 1, async () => {
+        const image = await guard(renderPage(pdf, planned, name, signal, createCanvas()))
+        if (cutShort) throw new Error('pdf.js could not draw the whole page')
+        return image
+      }))
       onProgress(pages.length, plan.length)
     }
     return { doublePages: double, pages }
   } finally {
     signal.removeEventListener('abort', destroy)
-    await destroy()
+    // A worker that is gone never answers the request to close.
+    await guard(destroy()).catch(() => {})
+    port.terminate()
   }
 }
 
