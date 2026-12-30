@@ -9,7 +9,7 @@
     "dev": "pnpm -r dev",
     "lint": "eslint \"packages/**/*.{ts,tsx}\"",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm build && node --test tests/security.test.cjs",
+    "test": "pnpm build && node --test tests/security.test.cjs tests/pdf.test.cjs",
     "clean": "pnpm -r clean",
     "release:version": "pnpm changeset version && pnpm install --lockfile-only"
   },

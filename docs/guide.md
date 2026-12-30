@@ -1167,6 +1167,38 @@ function ProductImages() {
 
 ---
 
+## EditablePdf
+
+A separate package, `@editable-ui/pdf`, for a PDF shown as page images, such as a menu or a brochure. The admin picks a new PDF, checks the preview and publishes; "Restore previous" goes one step back.
+
+```tsx
+import { EditablePdf, usePdfDocument } from '@editable-ui/pdf'
+
+const menu = usePdfDocument('menu.document', builtInMenu)
+
+<EditablePdf contentKey="menu.document" uploadFile={uploadFile} pdfjsPath="/pdfjs" />
+```
+
+Your site draws `menu.pages`, serves the pdf.js files and provides the upload route. See the [package README](../packages/pdf/README.md) for each step and the limits.
+
+To style the admin's controls, give any part your own classes. A part with a class loses its default look, so `!important` is not needed:
+
+```tsx
+<EditablePdf
+  contentKey="menu.document"
+  uploadFile={uploadFile}
+  pdfjsPath="/pdfjs"
+  classNames={{
+    button: 'rounded-full bg-emerald-800 px-4 py-2 text-sm text-white',
+    dialog: 'rounded-2xl bg-stone-50 p-6 text-sm text-stone-900 backdrop:bg-black/70',
+  }}
+/>
+```
+
+The [Styling section](../packages/pdf/README.md#styling) lists all the parts and what stays fixed.
+
+---
+
 ## Summary
 
 | Component | Use for |
@@ -1177,6 +1209,7 @@ function ProductImages() {
 | `EditableCollection` | Lists, tables, catalogs with multiple items |
 | `useCollectionItem` | Detail page for a single collection item |
 | `EditableGallery` | Image galleries with add, remove, drag-to-reorder |
+| `EditablePdf` | A PDF and its page images that an admin replaces (`@editable-ui/pdf`) |
 
 **Plugin provides:** data storage, admin edit UI, CRUD operations.
 

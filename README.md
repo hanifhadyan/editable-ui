@@ -306,6 +306,7 @@ When `onRowClick` is not provided and `modal` prop is used, clicking opens the b
 | `@editable-ui/storage-local` | Local filesystem image storage |
 | `@editable-ui/storage-s3` | S3-compatible image storage (AWS S3, Cloudflare R2, MinIO) |
 | `@editable-ui/next` | Next.js API route helpers |
+| [`@editable-ui/pdf`](./packages/pdf/README.md) | Replace a PDF and its page images from the site, with preview and one-step restore |
 | `@editable-ui/cli` | Interactive CLI initializer |
 
 ---
