@@ -16,8 +16,8 @@ export interface EditablePdfProps {
 
 // core 0.0.x keeps showing a value whose save failed. The next save builds on the one before it.
 // Kept per content key and outside the component, because the provider goes on showing that value
-// while the component is away from the page.
-const unsavedByKey = new Map<string, { value: string; base: string | undefined }>()
+// while the component is away from the page. `failed` is set once its save was given up on.
+const unsavedByKey = new Map<string, { value: string; base: string | undefined; failed?: boolean }>()
 
 export function EditablePdf(props: EditablePdfProps) {
   // Keyed, so that a chosen file, a retry or a message never carries over to another document.
@@ -41,8 +41,14 @@ function PdfControls({
   // Uploads take minutes: a save must build on the content of that moment, not of the click.
   const latest = useRef({ content, setContent })
   latest.current = { content, setContent }
+  // `unsavedByKey` is not state: a change to it that the page must show is followed by this.
+  // shortcut: a save that lands after the component was removed and shown again redraws the old one,
+  // so the warning stays until the next render; use a subscription if that proves to matter.
+  const [, redraw] = useState(0)
 
   if (!isAdmin) return null
+
+  const unconfirmed = unsavedByKey.get(contentKey)?.failed === true
 
   const stored = () => {
     const raw = latest.current.content[contentKey]?.value
@@ -61,16 +67,36 @@ function PdfControls({
     const work = latest.current.setContent(contentKey, value, 'attribute').then(() => {
       // Runs for an answer that comes after the wait was given up, too.
       const unsaved = unsavedByKey.get(contentKey)
-      if (unsaved?.value === value) unsavedByKey.delete(contentKey)
+      if (unsaved?.value === value) {
+        unsavedByKey.delete(contentKey)
+        redraw(count => count + 1)
+      }
       // An earlier save landed: the site holds it now, so the later unsaved one builds on it.
       else if (unsaved) unsaved.base = value
     })
     try {
       await saveState(work, onLate)
     } catch (cause) {
+      const unsaved = unsavedByKey.get(contentKey)
       // Nothing left unsaved: an earlier try of this same value landed meanwhile.
-      if (unsavedByKey.has(contentKey)) throw cause
+      if (!unsaved) return
+      unsaved.failed = true
+      redraw(count => count + 1)
+      throw cause
     }
+  }
+
+  const publish = async (doc: PdfDocument, onLate: () => void) => {
+    // What an earlier restore reported is no longer what visitors get.
+    const clear = () => {
+      setStatus('')
+      setError('')
+    }
+    await save(state => publishState(state, doc), () => {
+      clear()
+      onLate()
+    })
+    clear()
   }
 
   // No value can mean that nothing is published, or that the content has not loaded. Publishing over
@@ -129,6 +155,11 @@ function PdfControls({
       )}
       <span role="status">{status}</span>
       {error && <span role="alert" style={panelErrorStyle}>{error}</span>}
+      {unconfirmed && (
+        <span style={panelErrorStyle}>
+          This page may show the last change even if it was not saved. Reload it to see what visitors get.
+        </span>
+      )}
       {open && (
         <ReplaceDialog
           uploadFile={uploadFile}
@@ -136,7 +167,8 @@ function PdfControls({
           maxBytes={maxBytes}
           maxPages={maxPages}
           mayPublish={mayPublish}
-          publish={(doc, onLate) => save(state => publishState(state, doc), onLate)}
+          unconfirmed={unconfirmed}
+          publish={publish}
           onClose={() => {
             setOpen(false)
             buttonRef.current?.focus()
@@ -153,6 +185,8 @@ interface ReplaceDialogProps {
   maxBytes: number
   maxPages: number
   mayPublish: () => boolean
+  /** The last save has no known outcome, so the live document may be the new one already. */
+  unconfirmed: boolean
   publish: (doc: PdfDocument, onLate: () => void) => Promise<void>
   onClose: () => void
 }
@@ -166,6 +200,7 @@ function ReplaceDialog({
   maxBytes,
   maxPages,
   mayPublish,
+  unconfirmed,
   publish,
   onClose,
 }: ReplaceDialogProps) {
@@ -326,7 +361,7 @@ function ReplaceDialog({
     preparing: progress.total
       ? `Preparing page ${Math.min(progress.done + 1, progress.total)} of ${progress.total}…`
       : 'Reading the PDF…',
-    ready: `${count} ready. Nothing is published yet.`,
+    ready: `${count} ready. ${unconfirmed ? 'The last change could not be confirmed.' : 'Nothing is published yet.'}`,
     uploading: `Uploading: ${progress.done} of ${progress.total} files sent…`,
     saving: 'Saving…',
     done: 'Published. Visitors now see the new document.',
@@ -435,7 +470,9 @@ const failureText = (action: 'Publish' | 'Restore', cause: unknown) => {
     action === 'Publish'
       ? 'Press Publish to try again, or reload to check what visitors get (you will need to choose the file again).'
       : 'Reload the page to see what visitors get.'
-  return `${action} could not be confirmed: ${cause.message}. ${next}`
+  // The panel says this itself, beside the buttons.
+  const shown = action === 'Publish' ? ' This page may show the change even if it was not saved.' : ''
+  return `${action} could not be confirmed: ${cause.message}. ${next}${shown}`
 }
 
 const buttonStyle: React.CSSProperties = {
