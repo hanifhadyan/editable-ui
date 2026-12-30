@@ -174,6 +174,60 @@ Set the same limits in front of the route too, for example `client_max_body_size
 
 Serve `UPLOAD_DIR` at `/uploads` with your web server or a route, or store the files in object storage and return their `https:` address. `next start` does not serve files added to `public/` after the build.
 
+## Styling
+
+`classNames` takes your own classes, from Tailwind or a stylesheet. A part with a class gets none of the default colours, border, radius, shadow, padding, font size or button font, so an ordinary class sets them without `!important`. Give the class everything the part needs: what it leaves out comes from your CSS reset or the browser.
+
+| Part | What it is |
+|------|------------|
+| `root` | the wrapper of the buttons on the page |
+| `button` | Replace PDF and Publish |
+| `secondaryButton` | Restore previous, Cancel and Close |
+| `dialog` | the dialog |
+| `error` | every error or warning message, on the page and in the dialog |
+
+With Tailwind:
+
+```tsx
+<EditablePdf
+  contentKey="menu.document"
+  uploadFile={uploadFile}
+  pdfjsPath="/pdfjs"
+  classNames={{
+    root: 'mb-4',
+    button: 'rounded-full bg-emerald-800 px-4 py-2 text-sm font-medium text-white',
+    secondaryButton: 'rounded-full border border-emerald-800 bg-white px-4 py-2 text-sm text-emerald-800',
+    dialog: 'rounded-2xl bg-stone-50 p-6 text-sm text-stone-900 shadow-2xl backdrop:bg-black/70',
+    error: 'rounded-md bg-red-50 px-3 py-1 text-red-800',
+  }}
+/>
+```
+
+With plain CSS, for `classNames={{ button: 'pdf-button', secondaryButton: 'pdf-button-quiet', dialog: 'pdf-dialog', error: 'pdf-error' }}`:
+
+```css
+.pdf-button,
+.pdf-button-quiet {
+  padding: 10px 18px;
+  border: 1px solid #14532d;
+  border-radius: 999px;
+  font-family: inherit;
+}
+.pdf-button { background: #14532d; color: #fff; }
+.pdf-button-quiet { background: #fff; color: #14532d; }
+.pdf-button[aria-disabled="true"] { background: #4b5563; border-color: #4b5563; }
+
+.pdf-dialog { padding: 24px; border: 0; border-radius: 16px; background: #fafaf9; color: #1c1917; }
+.pdf-dialog::backdrop { background: rgb(0 0 0 / 0.7); }
+.pdf-dialog progress { accent-color: #14532d; }
+
+.pdf-error { padding: 4px 10px; border-radius: 6px; background: #fef2f2; color: #991b1b; }
+```
+
+These stay fixed whatever the classes say: the flex row of buttons on the page, the dialog's size, centring, scrolling and left-aligned text, the margin and wrapping of messages, the pointer and dimming of the buttons, and the layout of the dialog's title, preview (with its page borders) and progress bar.
+
+A disabled button is dimmed and has `aria-disabled="true"`, so `[aria-disabled="true"]` can add to that. Keyboard focus shows the browser's ring unless your CSS removes it. The file input, preview and progress bar have no part of their own: reach them from your `dialog` class, as `.pdf-dialog progress` does above. The default message beside the buttons has a white background, so give your `error` class one if the page behind is dark.
+
 ## Reference
 
 `EditablePdf`
@@ -185,6 +239,7 @@ Serve `UPLOAD_DIR` at `/uploads` with your web server or a route, or store the f
 | `pdfjsPath` | required | folder the pdf.js files are served from |
 | `maxBytes` | 25 MB | largest PDF accepted |
 | `maxPages` | 150 | most pages accepted in the PDF |
+| `classNames` | none | classes for the controls, see [Styling](#styling); type `EditablePdfClassNames` |
 
 `usePdfDocument(contentKey, fallback)` returns the published document, or `fallback` when nothing is published or the saved value is not valid.
 
