@@ -226,10 +226,12 @@ const wide = { width: 1000, height: 500 }
 const tall = { width: 500, height: 1000 }
 
 // A stand-in for pdf.js and the canvas: the real ones need a browser.
-function fakePdf(sheets, { failOpen, failPage, cutPage, lostWorker, silent, blobType = type => type } = {}) {
+function fakePdf(sheets, { failOpen, failPage, cutPage, damaged, lostWorker, silent, blobType = type => type } = {}) {
   const log = { loads: 0, destroyed: 0, cleaned: 0, terminated: 0, rendered: [], canvases: [], options: null, workerUrl: null }
   const listeners = {}
   const emit = (type, event) => listeners[type]?.forEach(listener => listener(event))
+  // What the worker script posts when pdf.js logs a stream it cannot read.
+  const report = when => damaged === when && emit('message', { data: { unreadableStream: true } })
   const createWorker = url => {
     log.workerUrl = url
     if (lostWorker) setImmediate(() => emit('error', {}))
@@ -250,9 +252,10 @@ function fakePdf(sheets, { failOpen, failPage, cutPage, lostWorker, silent, blob
         },
         getDocument(options) {
           log.options = options
+          report('open')
           const pdf = {
             numPages: sheets.length,
-            getPage: async number => ({
+            getPage: async number => (report('sizes'), {
               getViewport: ({ scale, offsetX = 0 }) => ({
                 width: sheets[number - 1].width * scale,
                 height: sheets[number - 1].height * scale,
@@ -404,6 +407,15 @@ test('a page pdf.js only half drew stops the conversion, although its render suc
   await assert.rejects(convert(fake), /Page 2 could not be rendered/)
   assert.equal(fake.log.rendered.length, 2)
   assert.equal(fake.log.terminated, 1)
+})
+
+test('damage pdf.js reports while it opens the PDF is not blamed on a page', async () => {
+  for (const damaged of ['open', 'sizes']) {
+    const fake = fakePdf([tall, tall], { damaged })
+    await assert.rejects(convert(fake), /^Error: This PDF is damaged and cannot be read\.$/)
+    assert.equal(fake.log.rendered.length, 0)
+    assert.equal(fake.log.terminated, 1)
+  }
 })
 
 // A one-page PDF whose drawing is the given compressed stream.

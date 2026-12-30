@@ -125,11 +125,16 @@ export async function convertPdf({
   })
   // A destroy that fails leaves nothing for the admin to act on.
   const destroy = () => task.destroy().catch(cause => console.warn('[editable-ui] Could not close the PDF', cause))
+  // A stream that could not be read before any page was drawn is not one page's fault.
+  const refuseIfDamaged = () => {
+    if (cutShort) throw damagedError()
+  }
 
   try {
     const pdf = await guard(task.promise.catch(cause => {
       throw openError(cause)
     }))
+    refuseIfDamaged()
     // A damaged page tree can report no pages, which would save as a document nothing can read.
     if (!(pdf.numPages >= 1)) throw new Error('This PDF has no pages.')
     if (pdf.numPages > maxPages) {
@@ -144,6 +149,7 @@ export async function convertPdf({
       )
       sheets.push({ width, height })
     }
+    refuseIfDamaged()
 
     const double = doublePages ?? sheets.some(isWide)
     const plan = planPages(sheets, double)
@@ -232,9 +238,11 @@ function openError(cause: unknown): Error {
   if (name === 'PasswordException') {
     return new Error('This PDF needs a password. Save a copy without one and choose it again.')
   }
-  if (name === 'InvalidPDFException') return new Error('This PDF is damaged and cannot be read.')
+  if (name === 'InvalidPDFException') return damagedError()
   return new Error(`This PDF could not be read: ${message}`)
 }
+
+const damagedError = () => new Error('This PDF is damaged and cannot be read.')
 
 function stopIfAborted(signal: AbortSignal) {
   if (signal.aborted) throw new Error('Stopped')
