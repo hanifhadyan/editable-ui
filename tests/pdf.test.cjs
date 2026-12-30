@@ -556,7 +556,9 @@ test('the built files keep the client directive and leave pdf.js to the site', (
     assert.match(code, /\/\* @vite-ignore \*\//)
     assert.doesNotMatch(code, /pdfjs-dist/)
   }
-  assert.doesNotMatch(fs.readFileSync(path.join(root, 'packages/pdf/dist/index.d.ts'), 'utf8'), /pdfjs-dist/)
+  const types = fs.readFileSync(path.join(root, 'packages/pdf/dist/index.d.ts'), 'utf8')
+  assert.doesNotMatch(types, /pdfjs-dist/)
+  assert.match(types, /export \{[^}]*\bEditablePdfClassNames\b/)
   const { dependencies } = require('../packages/pdf/package.json')
   assert.equal(dependencies, undefined)
 })
@@ -660,7 +662,7 @@ test('a save given up on is still heard when it lands', async () => {
 })
 
 // The dialog in a DOM, with a stand-in for the conversion and for the provider.
-async function mount(t, { core = 'current', value = saved(doc('old')), save = () => {}, uploadFile, sheets = 1 } = {}) {
+async function mount(t, { core = 'current', value = saved(doc('old')), save = () => {}, uploadFile, sheets = 1, classNames } = {}) {
   const { JSDOM } = fromPackage('jsdom')
   const dom = new JSDOM('<div id="root"></div>', { url: 'https://site.example/' })
   const { window } = dom
@@ -711,7 +713,7 @@ async function mount(t, { core = 'current', value = saved(doc('old')), save = ()
   page.render = contentKey => React.act(async () => {
     // No key: the provider stays and the page under it has no EditablePdf, as after an in-app link.
     reactRoot.render(React.createElement(Provider, null,
-      contentKey && React.createElement(EditablePdf, { contentKey, pdfjsPath: '/pdfjs', uploadFile: send })))
+      contentKey && React.createElement(EditablePdf, { contentKey, pdfjsPath: '/pdfjs', uploadFile: send, classNames })))
   })
 
   const settle = () => React.act(async () => {
@@ -1080,3 +1082,115 @@ for (const core of ['current', '0.0.x']) {
     assert.ok(page.find('Publish'))
   })
 }
+
+
+// Inline styles as jsdom stores them, so that the order of writing does not matter.
+const declared = style => Object.fromEntries(Array.from(style, name => [name, style.getPropertyValue(name)]))
+const styles = css => {
+  const element = document.createElement('i')
+  element.style.cssText = css
+  return declared(element.style)
+}
+
+// The look of each part before it could be styled, apart from the button font, and what stays with a class.
+const flexRow = 'display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px'
+const blackButton = 'cursor: pointer; padding: 8px 12px; background: #000; color: #fff; border: none; border-radius: 6px; font-size: 14px; font-family: inherit'
+const greyButton = blackButton.replace('#000', '#eee').replace('#fff', '#333')
+const frame = 'box-sizing: border-box; margin: auto; width: min(900px, calc(100% - 16px)); max-height: calc(100% - 16px); text-align: left'
+const surface = 'padding: 16px; border: 1px solid #ddd; border-radius: 8px; box-shadow: 0 4px 20px rgba(0,0,0,0.15); background: #fff; color: #000; font-size: 14px'
+const message = 'margin: 8px 0; overflow-wrap: anywhere'
+const inDialog = `${message}; color: #b00020`
+const beside = `${inDialog}; background: #fff; padding: 4px 8px; border-radius: 6px`
+
+// Every element that belongs to a part, gathered on the way through a failed restore and publish.
+async function controls(t, classNames) {
+  const save = call => {
+    if (call < 3) throw new Error('save failed')
+  }
+  const page = await mount(t, { core: '0.0.x', value: restorable, classNames, save })
+  const seen = []
+  const see = (part, name, element, plain, kept) => {
+    assert.ok(element, name)
+    seen.push({ part, name, plain, kept, className: element.getAttribute('class'), style: declared(element.style) })
+  }
+  const host = document.getElementById('root').firstElementChild
+  see('root', 'wrapper', host, flexRow, flexRow)
+  see('button', 'Replace PDF', page.find('Replace PDF'), blackButton, 'cursor: pointer')
+  see('secondaryButton', 'Restore previous', page.find('Restore previous'), greyButton, 'cursor: pointer')
+  await page.press('Restore previous')
+  see('error', 'restore error', host.querySelector('[role="alert"]'), beside, message)
+  const warning = [...host.children].find(child => child.textContent.startsWith('This page may show'))
+  see('error', 'unsaved warning', warning, beside, message)
+  await page.press('Replace PDF')
+  await page.pick()
+  see('dialog', 'dialog', host.querySelector('dialog'), `${frame}; ${surface}`, frame)
+  see('button', 'Publish', page.find('Publish'), blackButton, 'cursor: pointer')
+  see('secondaryButton', 'Cancel', page.find('Cancel'), greyButton, 'cursor: pointer')
+  await page.press('Publish')
+  see('error', 'publish error', host.querySelector('dialog [role="alert"]'), inDialog, message)
+  await page.press('Publish')
+  see('secondaryButton', 'Close', page.find('Close'), greyButton, 'cursor: pointer')
+  return seen
+}
+
+const everyPart = value => ({ root: value, button: value, secondaryButton: value, dialog: value, error: value })
+
+for (const [given, classNames] of [['no classNames', undefined], ['empty classes', everyPart('')], ['blank classes', everyPart('  ')]]) {
+  test(`with ${given} every part has the default look and no class`, async t => {
+    for (const { name, className, style, plain } of await controls(t, classNames)) {
+      assert.equal(className, null, name)
+      assert.deepEqual(style, styles(plain), name)
+    }
+  })
+}
+
+for (const styled of Object.keys(everyPart())) {
+  test(`a class for ${styled} lands on each of its elements and replaces only their look`, async t => {
+    const seen = await controls(t, { [styled]: 'mine other' })
+    assert.ok(seen.some(({ part }) => part === styled))
+    for (const { part, name, className, style, plain, kept } of seen) {
+      assert.equal(className, part === styled ? 'mine other' : null, name)
+      assert.deepEqual(style, styles(part === styled ? kept : plain), name)
+    }
+  })
+}
+
+for (const [given, classNames] of [['the default look', undefined], ['custom classes', everyPart('mine')]]) {
+  test(`with ${given} a disabled button is dimmed, an enabled one is not`, async t => {
+    const saves = pendingSaves()
+    const page = await mount(t, { value: restorable, classNames, save: saves.save })
+    const looks = text => {
+      const element = page.find(text)
+      return [element.getAttribute('aria-disabled'), element.style.opacity, element.style.cursor]
+    }
+    const off = ['true', '0.5', 'default']
+    const on = ['false', '', 'pointer']
+    await page.press('Restore previous')
+    assert.deepEqual([looks('Replace PDF'), looks('Restore previous')], [off, off])
+    saves.calls[0].resolve()
+    await page.settle()
+    assert.deepEqual([looks('Replace PDF'), looks('Restore previous')], [on, on])
+    await page.press('Replace PDF')
+    await page.pick()
+    await page.press('Publish')
+    assert.deepEqual([looks('Publish'), looks('Cancel')], [off, off])
+    saves.calls[1].resolve()
+    await page.settle()
+    assert.deepEqual(looks('Close'), on)
+  })
+}
+
+// jsdom drops `border: none`, so the server's markup shows it.
+test('a button keeps its borderless look only while it has no class', () => {
+  const element = React.cloneElement(button(), { classNames: { button: 'mine' } })
+  const [replace, restore] = render(element, true, saved(doc('a'), null, true)).match(/<button[^>]*>/g)
+  assert.match(replace, /class="mine"/)
+  assert.doesNotMatch(replace, /border|background|padding/)
+  assert.doesNotMatch(restore, /class=/)
+  assert.match(restore, /border:none/)
+})
+
+test('a visitor gets nothing, whatever classNames holds', () => {
+  const element = React.cloneElement(button(), { classNames: everyPart('mine') })
+  assert.equal(render(element, false, saved(doc('a'), null, true)), '')
+})

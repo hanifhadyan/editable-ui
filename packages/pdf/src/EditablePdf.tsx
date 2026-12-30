@@ -12,6 +12,20 @@ export interface EditablePdfProps {
   pdfjsPath: string
   maxBytes?: number
   maxPages?: number
+  classNames?: EditablePdfClassNames
+}
+
+/** Classes for the admin's controls. A part with a class loses its default look, not its layout. */
+export interface EditablePdfClassNames {
+  /** The wrapper of the buttons on the page. */
+  root?: string
+  /** Replace PDF and Publish. */
+  button?: string
+  /** Restore previous, Cancel and Close. */
+  secondaryButton?: string
+  dialog?: string
+  /** Every error or warning message. */
+  error?: string
 }
 
 // core 0.0.x keeps showing a value whose save failed. The next save builds on the one before it.
@@ -30,6 +44,7 @@ function PdfControls({
   pdfjsPath,
   maxBytes = 25 * 1024 * 1024,
   maxPages = 150,
+  classNames = {},
 }: EditablePdfProps) {
   const { isAdmin, content, setContent } = useEditableContext()
   const [open, setOpen] = useState(false)
@@ -131,13 +146,14 @@ function PdfControls({
     }
   }
 
+  const panelError = part(classNames.error, errorLayout, panelErrorLook)
+
   return (
-    <span style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+    <span {...part(classNames.root, rootLayout)}>
       <button
         ref={buttonRef}
         type="button"
-        style={dimmed(buttonStyle, restoring)}
-        aria-disabled={restoring}
+        {...buttonPart(classNames.button, buttonLook, restoring)}
         onClick={() => {
           if (restoreRunning.current) return
           setStatus('')
@@ -149,19 +165,20 @@ function PdfControls({
       </button>
       {parseState(stored())?.hasPrevious && (
         // aria-disabled, unlike disabled, leaves the focus where it is.
-        <button type="button" style={dimmed(quietStyle, restoring)} aria-disabled={restoring} onClick={restore}>
+        <button type="button" {...buttonPart(classNames.secondaryButton, secondaryLook, restoring)} onClick={restore}>
           Restore previous
         </button>
       )}
       <span role="status">{status}</span>
-      {error && <span role="alert" style={panelErrorStyle}>{error}</span>}
+      {error && <span role="alert" {...panelError}>{error}</span>}
       {unconfirmed && (
-        <span style={panelErrorStyle}>
+        <span {...panelError}>
           This page may show the last change even if it was not saved. Reload it to see what visitors get.
         </span>
       )}
       {open && (
         <ReplaceDialog
+          classNames={classNames}
           uploadFile={uploadFile}
           pdfjsPath={pdfjsPath}
           maxBytes={maxBytes}
@@ -180,6 +197,7 @@ function PdfControls({
 }
 
 interface ReplaceDialogProps {
+  classNames: EditablePdfClassNames
   uploadFile: UploadFile
   pdfjsPath: string
   maxBytes: number
@@ -195,6 +213,7 @@ type Phase = 'idle' | 'preparing' | 'ready' | 'uploading' | 'saving' | 'done'
 type Preview = PageImage & { url: string }
 
 function ReplaceDialog({
+  classNames,
   uploadFile,
   pdfjsPath,
   maxBytes,
@@ -371,7 +390,7 @@ function ReplaceDialog({
     <dialog
       ref={dialogRef}
       aria-label="Replace PDF"
-      style={dialogStyle}
+      {...part(classNames.dialog, dialogLayout, dialogLook)}
       onKeyDown={event => {
         if (event.key !== 'Escape') return
         // Left to the browser, a second Escape closes the dialog without asking.
@@ -437,18 +456,17 @@ function ReplaceDialog({
           style={{ width: '100%' }}
         />
       )}
-      {error && <p role="alert" style={errorStyle}>{error}</p>}
+      {error && <p role="alert" {...part(classNames.error, errorLayout, errorLook)}>{error}</p>}
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 12 }}>
         {pages && phase !== 'done' && (
-          <button type="button" style={dimmed(buttonStyle, busy)} aria-disabled={busy} onClick={publishNow}>
+          <button type="button" {...buttonPart(classNames.button, buttonLook, busy)} onClick={publishNow}>
             Publish
           </button>
         )}
         <button
           ref={closeRef}
           type="button"
-          style={dimmed(quietStyle, phase === 'saving')}
-          aria-disabled={phase === 'saving'}
+          {...buttonPart(classNames.secondaryButton, secondaryLook, phase === 'saving')}
           onClick={requestClose}
         >
           {phase === 'done' ? 'Close' : 'Cancel'}
@@ -475,40 +493,53 @@ const failureText = (action: 'Publish' | 'Restore', cause: unknown) => {
   return `${action} could not be confirmed: ${cause.message}. ${next}${shown}`
 }
 
-const buttonStyle: React.CSSProperties = {
+// An inline style beats any class, so a part with a class gets its layout only.
+const part = (className: string | undefined, layout: React.CSSProperties, look?: React.CSSProperties) =>
+  className?.trim() ? { className, style: layout } : { style: { ...layout, ...look } }
+
+// aria-disabled keeps the focus but not the look of a disabled button, so that stays with any class.
+const buttonPart = (className: string | undefined, look: React.CSSProperties, off: boolean) => ({
+  'aria-disabled': off,
+  ...part(className, off ? { cursor: 'default', opacity: 0.5 } : { cursor: 'pointer' }, look),
+})
+
+const rootLayout: React.CSSProperties = { display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }
+
+const buttonLook: React.CSSProperties = {
   padding: '8px 12px',
   background: '#000',
   color: '#fff',
   border: 'none',
   borderRadius: 6,
-  cursor: 'pointer',
   fontSize: 14,
+  fontFamily: 'inherit',
 }
 
-const quietStyle: React.CSSProperties = { ...buttonStyle, background: '#eee', color: '#333' }
+const secondaryLook: React.CSSProperties = { ...buttonLook, background: '#eee', color: '#333' }
 
-// aria-disabled keeps the focus but not the look of a disabled button.
-const dimmed = (style: React.CSSProperties, off: boolean): React.CSSProperties =>
-  off ? { ...style, opacity: 0.5, cursor: 'default' } : style
+const errorLayout: React.CSSProperties = { margin: '8px 0', overflowWrap: 'anywhere' }
 
-const errorStyle: React.CSSProperties = { color: '#b00020', margin: '8px 0', overflowWrap: 'anywhere' }
+const errorLook: React.CSSProperties = { color: '#b00020' }
 
 // Outside the dialog the page behind can be dark.
-const panelErrorStyle: React.CSSProperties = { ...errorStyle, background: '#fff', padding: '4px 8px', borderRadius: 6 }
+const panelErrorLook: React.CSSProperties = { ...errorLook, background: '#fff', padding: '4px 8px', borderRadius: 6 }
 
-const dialogStyle: React.CSSProperties = {
+const dialogLayout: React.CSSProperties = {
   boxSizing: 'border-box',
   // Restated: CSS resets remove the margin that centres a modal dialog.
   margin: 'auto',
   width: 'min(900px, calc(100% - 16px))',
   maxHeight: 'calc(100% - 16px)',
+  textAlign: 'left',
+}
+
+const dialogLook: React.CSSProperties = {
   padding: 16,
   border: '1px solid #ddd',
   borderRadius: 8,
   boxShadow: '0 4px 20px rgba(0,0,0,0.15)',
   background: '#fff',
   color: '#000',
-  textAlign: 'left',
   fontSize: 14,
 }
 
