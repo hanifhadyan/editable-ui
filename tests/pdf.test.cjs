@@ -216,7 +216,7 @@ const wide = { width: 1000, height: 500 }
 const tall = { width: 500, height: 1000 }
 
 // A stand-in for pdf.js and the canvas: the real ones need a browser.
-function fakePdf(sheets, { failOpen, failPage, cutPage, lostWorker, blobType = type => type } = {}) {
+function fakePdf(sheets, { failOpen, failPage, cutPage, lostWorker, silent, blobType = type => type } = {}) {
   const log = { loads: 0, destroyed: 0, cleaned: 0, terminated: 0, rendered: [], canvases: [], options: null, workerUrl: null }
   const listeners = {}
   const emit = (type, event) => listeners[type]?.forEach(listener => listener(event))
@@ -261,9 +261,9 @@ function fakePdf(sheets, { failOpen, failPage, cutPage, lostWorker, blobType = t
           }
           let promise = Promise.resolve(pdf)
           if (failOpen) promise = Promise.reject(Object.assign(new Error('open failed'), { name: failOpen }))
-          if (lostWorker) promise = new Promise(() => {})
+          if (lostWorker || silent) promise = new Promise(() => {})
           // A worker that never started answers nothing, not even a request to close.
-          const destroy = () => (log.destroyed++, lostWorker ? new Promise(() => {}) : Promise.resolve())
+          const destroy = () => (log.destroyed++, lostWorker || silent ? new Promise(() => {}) : Promise.resolve())
           return { promise, destroy }
         },
       },
@@ -469,6 +469,17 @@ for (const [damage, stream] of Object.entries({
 test('a pdf.js worker that does not load is an error, not an endless wait', async () => {
   const fake = fakePdf([tall], { lostWorker: true })
   await assert.rejects(convert(fake), /pdf\.js worker/)
+  assert.equal(fake.log.terminated, 1)
+})
+
+test('stopping while the PDF is still opening ends the worker', async () => {
+  const controller = new AbortController()
+  // Never opens and never closes, as pdf.js can when its worker is stopped early.
+  const fake = fakePdf([tall], { silent: true })
+  const running = convert(fake, { signal: controller.signal })
+  while (!fake.log.options) await new Promise(resolve => setImmediate(resolve))
+  controller.abort()
+  await assert.rejects(running, /Stopped/)
   assert.equal(fake.log.terminated, 1)
 })
 

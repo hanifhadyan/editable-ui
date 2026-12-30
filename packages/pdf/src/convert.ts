@@ -105,7 +105,12 @@ export async function convertPdf({
   port.addEventListener('message', ({ data }: MessageEvent) => {
     if (data?.unreadableStream || (data?.stream && data.reason)) cutShort = true
   })
-  const guard = <T>(work: Promise<T>) => Promise.race([work, workerLost])
+  // pdf.js can leave a load that is being destroyed unsettled, so closing does not wait on it.
+  const stopped = new Promise<never>((_, reject) => {
+    signal.addEventListener('abort', () => reject(new Error('Stopped')), { once: true })
+  })
+  stopped.catch(() => {})
+  const guard = <T>(work: Promise<T>) => Promise.race([work, workerLost, stopped])
 
   const task = pdfjs.getDocument({
     // 5 is VerbosityLevel.INFOS, the level a damaged stream is logged at.
@@ -120,7 +125,6 @@ export async function convertPdf({
   })
   // A destroy that fails leaves nothing for the admin to act on.
   const destroy = () => task.destroy().catch(cause => console.warn('[editable-ui] Could not close the PDF', cause))
-  signal.addEventListener('abort', destroy, { once: true })
 
   try {
     const pdf = await guard(task.promise.catch(cause => {
@@ -158,7 +162,6 @@ export async function convertPdf({
     }
     return { doublePages: double, pages }
   } finally {
-    signal.removeEventListener('abort', destroy)
     // A worker that is gone never answers the request to close.
     await guard(destroy()).catch(() => {})
     port.terminate()
