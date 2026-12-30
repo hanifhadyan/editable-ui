@@ -14,7 +14,12 @@ export interface EditablePdfProps {
   maxPages?: number
 }
 
-export function EditablePdf({
+export function EditablePdf(props: EditablePdfProps) {
+  // Keyed, so that a chosen file, a retry or a message never carries over to another document.
+  return <PdfControls key={props.contentKey} {...props} />
+}
+
+function PdfControls({
   contentKey,
   uploadFile,
   pdfjsPath,

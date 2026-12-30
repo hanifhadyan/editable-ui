@@ -752,6 +752,69 @@ test('an empty preview cannot be published', async t => {
   assert.deepEqual([page.uploads, page.writes], [[], []])
 })
 
+test('another content key drops a prepared preview', async t => {
+  const page = await mount(t)
+  await page.press('Replace PDF')
+  await page.pick()
+  await page.render('other')
+  assert.equal(page.find('Publish'), undefined)
+  assert.equal(page.revoked.length, 1)
+  assert.deepEqual(page.writes, [])
+})
+
+test('another content key stops an upload and saves nothing', async t => {
+  const sent = []
+  const page = await mount(t, {
+    uploadFile: (file, { signal }) => new Promise(resolve => sent.push({ signal, resolve })),
+  })
+  await page.press('Replace PDF')
+  await page.pick()
+  await page.press('Publish')
+  await page.render('other')
+  assert.ok(sent.length > 0 && sent.every(({ signal }) => signal.aborted))
+  sent.forEach(({ resolve }) => resolve('/u/late'))
+  await page.settle()
+  assert.deepEqual(page.writes, [])
+})
+
+test('a second press of Publish starts nothing', async t => {
+  const sent = []
+  const page = await mount(t, { uploadFile: file => new Promise(() => sent.push(file.name)) })
+  await page.press('Replace PDF')
+  await page.pick()
+  await page.press('Publish')
+  await page.press('Publish')
+  assert.deepEqual(sent, ['new.pdf', 'page-001.webp'])
+})
+
+test('closing during an upload asks, warns on leaving, and returns focus and memory', async t => {
+  const signals = []
+  const page = await mount(t, {
+    uploadFile: (file, { signal }) => new Promise(() => signals.push(signal)),
+  })
+  const leave = () => {
+    const event = new window.Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(event)
+    return event.defaultPrevented
+  }
+  await page.press('Replace PDF')
+  await page.pick()
+  assert.equal(leave(), false)
+  await page.press('Publish')
+  assert.equal(leave(), true)
+  page.answer = false
+  await page.press('Cancel')
+  assert.match(page.confirms.at(-1), /Stop the upload/)
+  assert.equal(signals[0].aborted, false)
+  page.answer = true
+  await page.press('Cancel')
+  assert.equal(signals[0].aborted, true)
+  assert.equal(leave(), false)
+  assert.equal(document.activeElement, page.find('Replace PDF'))
+  assert.equal(page.revoked.length, 1)
+  assert.deepEqual(page.writes, [])
+})
+
 test('a save that never answers can be closed, without claiming it was cancelled', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const page = await mount(t, { save: () => new Promise(() => {}) })
