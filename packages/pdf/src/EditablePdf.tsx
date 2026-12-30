@@ -380,7 +380,17 @@ function ReplaceDialog({
     preparing: progress.total
       ? `Preparing page ${Math.min(progress.done + 1, progress.total)} of ${progress.total}…`
       : 'Reading the PDF…',
-    ready: `${count} ready. ${unconfirmed ? 'The last change could not be confirmed.' : 'Nothing is published yet.'}`,
+    // Elements, so that the unsaved warning inside it can take the error class.
+    ready: (
+      <>
+        {count} ready.{' '}
+        {unconfirmed ? (
+          <span {...part(classNames.error, errorLayout)}>The last change could not be confirmed.</span>
+        ) : (
+          'Nothing is published yet.'
+        )}
+      </>
+    ),
     uploading: `Uploading: ${progress.done} of ${progress.total} files sent…`,
     saving: 'Saving…',
     done: 'Published. Visitors now see the new document.',

@@ -801,7 +801,7 @@ test('on 0.0.x a failed save, then leaving the page and coming back, keeps the l
 })
 
 test('an unconfirmed publish is not called unpublished, and its warning stays beside the button', async t => {
-  const page = await mount(t, { core: '0.0.x', save: failFirst })
+  const page = await mount(t, { core: '0.0.x', save: failFirst, classNames: { error: 'mine' } })
   const note = /This page may show the last change even if it was not saved/
   await page.press('Replace PDF')
   await page.pick()
@@ -816,6 +816,8 @@ test('an unconfirmed publish is not called unpublished, and its warning stays be
   await page.press('Replace PDF')
   await page.pick()
   assert.match(page.text(), /1 page ready\. The last change could not be confirmed\./)
+  const warning = document.querySelector('dialog [role="status"] span')
+  assert.deepEqual([warning?.className, warning?.textContent], ['mine', 'The last change could not be confirmed.'])
   await page.press('Publish')
   assert.match(page.text(), /Visitors now see the new document/)
   assert.doesNotMatch(page.text(), note)
@@ -1124,6 +1126,8 @@ async function controls(t, classNames) {
   await page.press('Replace PDF')
   await page.pick()
   see('dialog', 'dialog', host.querySelector('dialog'), `${frame}; ${surface}`, frame)
+  // Part of the status line, so it has no look of its own.
+  see('error', 'dialog warning', host.querySelector('dialog [role="status"] span'), message, message)
   see('button', 'Publish', page.find('Publish'), blackButton, 'cursor: pointer')
   see('secondaryButton', 'Cancel', page.find('Cancel'), greyButton, 'cursor: pointer')
   await page.press('Publish')
