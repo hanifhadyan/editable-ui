@@ -172,12 +172,41 @@ test('closing stops the remaining uploads', async () => {
   const controller = new AbortController()
   const started = []
   await assert.rejects(uploadAll(files(9), async (file, { signal }) => {
-    assert.equal(signal, controller.signal)
-    started.push(file.name)
+    started.push(signal)
     controller.abort()
     return `/u/${file.name}`
   }, new Map(), controller.signal, () => {}))
   assert.equal(started.length, 1)
+  assert.equal(started[0].aborted, true)
+})
+
+test('closing does not wait for an upload that ignores its signal', async () => {
+  const { uploadAll } = loadSource('publish')
+  const controller = new AbortController()
+  const running = uploadAll(files(1), () => new Promise(() => {}), new Map(), controller.signal, () => {})
+  controller.abort()
+  await assert.rejects(running, /Upload stopped/)
+})
+
+test('a stalled upload does not hide the failure of another one', async () => {
+  const { uploadAll } = loadSource('publish')
+  const done = new Map()
+  let answerLate
+  let signal
+  await assert.rejects(uploadAll(files(5), async (file, options) => {
+    if (file.name === 'f0') {
+      signal = options.signal
+      return new Promise(resolve => (answerLate = resolve))
+    }
+    if (file.name === 'f1') throw new Error('boom')
+    return `/u/${file.name}`
+  }, done, new AbortController().signal, () => {}, 5), /f1: boom/)
+  assert.equal(signal.aborted, true)
+  const kept = [...done.keys()].map(file => file.name)
+  answerLate('/u/f0')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.ok(kept.includes('f2'))
+  assert.deepEqual([...done.keys()].map(file => file.name), kept)
 })
 
 const wide = { width: 1000, height: 500 }

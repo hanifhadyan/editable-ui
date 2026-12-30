@@ -3,6 +3,8 @@ import { isSafeUrl } from './rules'
 export type UploadFile = (file: File, options: { signal: AbortSignal }) => Promise<string>
 
 const PARALLEL_UPLOADS = 3
+// How long the other uploads get to finish once one has failed.
+const FAILURE_GRACE = 10_000
 
 /**
  * Uploads the files that `done` does not hold yet and returns every address in the order of `files`.
@@ -13,7 +15,8 @@ export async function uploadAll(
   uploadFile: UploadFile,
   done: Map<File, string>,
   signal: AbortSignal,
-  onProgress: (uploaded: number) => void
+  onProgress: (uploaded: number) => void,
+  grace = FAILURE_GRACE
 ): Promise<string[]> {
   const count = () => files.filter(file => done.has(file)).length
   const pending = files.filter(file => !done.has(file))
@@ -21,21 +24,36 @@ export async function uploadAll(
   let failure: Error | undefined
   onProgress(count())
 
+  // Aborts with `signal`, and also to drop uploads that would keep a failure from being reported.
+  const attempt = new AbortController()
+  const stop = () => attempt.abort()
+  const stopped = new Promise<never>((_, reject) => {
+    attempt.signal.addEventListener('abort', () => reject(new Error('Upload stopped')), { once: true })
+  })
+  stopped.catch(() => {})
+  signal.addEventListener('abort', stop, { once: true })
+  if (signal.aborted) stop()
+  let deadline: ReturnType<typeof setTimeout> | undefined
+
   const worker = async () => {
     // Uploads already on their way finish after a failure, so a retry can keep them.
-    while (!failure && !signal.aborted && next < pending.length) {
+    while (!failure && !attempt.signal.aborted && next < pending.length) {
       const file = pending[next++]
       try {
-        const url = await uploadFile(file, { signal })
+        // Raced, so that an upload that ignores its signal is not waited for and its late answer is dropped.
+        const url = await Promise.race([uploadFile(file, { signal: attempt.signal }), stopped])
         if (!isSafeUrl(url)) throw new Error('the upload did not return a root-relative or https address')
         done.set(file, url)
         onProgress(count())
       } catch (cause) {
         failure ??= new Error(`${file.name}: ${cause instanceof Error ? cause.message : String(cause)}`)
+        deadline ??= setTimeout(stop, grace)
       }
     }
   }
   await Promise.all(Array.from({ length: PARALLEL_UPLOADS }, worker))
+  clearTimeout(deadline)
+  signal.removeEventListener('abort', stop)
 
   if (signal.aborted) throw new Error('Upload stopped')
   if (failure) throw failure
