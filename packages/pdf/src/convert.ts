@@ -221,7 +221,9 @@ async function onPage<T>(number: number, work: () => Promise<T>): Promise<T> {
     return await work()
   } catch (cause) {
     console.error(`[editable-ui] Page ${number} failed`, cause)
-    throw new Error(`Page ${number} could not be rendered, so nothing was prepared.`)
+    throw new Error(
+      `Page ${number} could not be rendered, so nothing was prepared. Export the PDF again and check its page ${number}.`
+    )
   }
 }
 

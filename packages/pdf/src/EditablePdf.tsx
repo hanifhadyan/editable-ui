@@ -122,12 +122,12 @@ function PdfControls({
       </button>
       {parseState(stored())?.hasPrevious && (
         // aria-disabled, unlike disabled, leaves the focus where it is.
-        <button type="button" style={quietStyle} aria-disabled={restoring} onClick={restore}>
+        <button type="button" style={dimmed(quietStyle, restoring)} aria-disabled={restoring} onClick={restore}>
           Restore previous
         </button>
       )}
       <span role="status">{status}</span>
-      {error && <span role="alert" style={errorStyle}>{error}</span>}
+      {error && <span role="alert" style={panelErrorStyle}>{error}</span>}
       {open && (
         <ReplaceDialog
           uploadFile={uploadFile}
@@ -194,6 +194,13 @@ function ReplaceDialog({
     setPages(null)
   }
 
+  // Page images of an earlier preview can never be sent again; the PDF itself can.
+  const forgetUploads = (keep: File) => {
+    for (const sent of uploaded.current.keys()) {
+      if (sent !== keep) uploaded.current.delete(sent)
+    }
+  }
+
   useEffect(() => {
     const dialog = dialogRef.current
     if (dialog && !dialog.open) dialog.showModal()
@@ -219,6 +226,7 @@ function ReplaceDialog({
     job.current?.abort()
     const { signal } = (job.current = new AbortController())
     dropPreview()
+    forgetUploads(source)
     setDoublePages(double)
     setError('')
     setProgress({ done: 0, total: 0 })
@@ -336,7 +344,7 @@ function ReplaceDialog({
     >
       <p style={{ margin: '0 0 12px', fontWeight: 600 }}>Replace PDF</p>
       <input type="file" accept="application/pdf,.pdf" aria-label="PDF file" disabled={busy} onChange={pick} />
-      {file && doublePages !== undefined && (
+      {file && doublePages !== undefined && phase !== 'done' && (
         <label style={{ display: 'block', marginTop: 8 }}>
           <input
             type="checkbox"
@@ -344,8 +352,27 @@ function ReplaceDialog({
             disabled={busy}
             onChange={event => void prepare(file, event.target.checked)}
           />{' '}
-          Double pages
+          Double pages (cut wide sheets in two)
         </label>
+      )}
+      {file && (
+        <p style={{ margin: '8px 0', overflowWrap: 'anywhere' }}>{pages ? `${count} · ${file.name}` : file.name}</p>
+      )}
+      {pages && (
+        <ol aria-label="Page preview" tabIndex={0} style={previewStyle}>
+          {pages.map((page, index) => (
+            <li key={page.url}>
+              <img
+                src={page.url}
+                alt={`Page ${index + 1}`}
+                width={page.width}
+                height={page.height}
+                style={{ width: '100%', height: 'auto', display: 'block', border: '1px solid #ddd' }}
+              />
+              <span aria-hidden="true">{index + 1}</span>
+            </li>
+          ))}
+        </ol>
       )}
       <p role="status" style={{ margin: '8px 0' }}>{statusText}</p>
       {(phase === 'preparing' || phase === 'uploading') && progress.total > 0 && (
@@ -357,32 +384,19 @@ function ReplaceDialog({
         />
       )}
       {error && <p role="alert" style={errorStyle}>{error}</p>}
-      {pages && file && (
-        <>
-          <p style={{ margin: '8px 0', overflowWrap: 'anywhere' }}>{count} · {file.name}</p>
-          <ol aria-label="Page preview" tabIndex={0} style={previewStyle}>
-            {pages.map((page, index) => (
-              <li key={page.url}>
-                <img
-                  src={page.url}
-                  alt={`Page ${index + 1}`}
-                  width={page.width}
-                  height={page.height}
-                  style={{ width: '100%', height: 'auto', display: 'block', border: '1px solid #ddd' }}
-                />
-                <span aria-hidden="true">{index + 1}</span>
-              </li>
-            ))}
-          </ol>
-        </>
-      )}
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 12 }}>
         {pages && phase !== 'done' && (
-          <button type="button" style={buttonStyle} aria-disabled={busy} onClick={publishNow}>
+          <button type="button" style={dimmed(buttonStyle, busy)} aria-disabled={busy} onClick={publishNow}>
             Publish
           </button>
         )}
-        <button ref={closeRef} type="button" style={quietStyle} aria-disabled={phase === 'saving'} onClick={requestClose}>
+        <button
+          ref={closeRef}
+          type="button"
+          style={dimmed(quietStyle, phase === 'saving')}
+          aria-disabled={phase === 'saving'}
+          onClick={requestClose}
+        >
           {phase === 'done' ? 'Close' : 'Cancel'}
         </button>
       </div>
@@ -410,10 +424,19 @@ const buttonStyle: React.CSSProperties = {
 
 const quietStyle: React.CSSProperties = { ...buttonStyle, background: '#eee', color: '#333' }
 
-const errorStyle: React.CSSProperties = { color: '#b00020', margin: '8px 0' }
+// aria-disabled keeps the focus but not the look of a disabled button.
+const dimmed = (style: React.CSSProperties, off: boolean): React.CSSProperties =>
+  off ? { ...style, opacity: 0.5, cursor: 'default' } : style
+
+const errorStyle: React.CSSProperties = { color: '#b00020', margin: '8px 0', overflowWrap: 'anywhere' }
+
+// Outside the dialog the page behind can be dark.
+const panelErrorStyle: React.CSSProperties = { ...errorStyle, background: '#fff', padding: '4px 8px', borderRadius: 6 }
 
 const dialogStyle: React.CSSProperties = {
   boxSizing: 'border-box',
+  // Restated: CSS resets remove the margin that centres a modal dialog.
+  margin: 'auto',
   width: 'min(900px, calc(100% - 16px))',
   maxHeight: 'calc(100% - 16px)',
   padding: 16,
