@@ -72,6 +72,15 @@ export function EditablePdf({
     )
   }
 
+  // No value can mean that nothing is published, or that the content has not loaded. Publishing over
+  // an unloaded document would lose it from "Restore previous", and only the admin can tell which.
+  const mayPublish = () =>
+    stored() !== undefined ||
+    window.confirm(
+      'No saved document has loaded for this page. If one was published before, press Cancel and reload, ' +
+        'or "Restore previous" will not bring it back. Publish anyway?'
+    )
+
   const restore = async () => {
     if (restoreRunning.current) return
     if (!window.confirm('Restore the previous document? Visitors will see it at once.')) return
@@ -120,6 +129,7 @@ export function EditablePdf({
           pdfjsPath={pdfjsPath}
           maxBytes={maxBytes}
           maxPages={maxPages}
+          mayPublish={mayPublish}
           publish={doc => save(state => publishState(state, doc))}
           onClose={() => {
             setOpen(false)
@@ -136,6 +146,7 @@ interface ReplaceDialogProps {
   pdfjsPath: string
   maxBytes: number
   maxPages: number
+  mayPublish: () => boolean
   publish: (doc: PdfDocument) => Promise<void>
   onClose: () => void
 }
@@ -143,7 +154,15 @@ interface ReplaceDialogProps {
 type Phase = 'idle' | 'preparing' | 'ready' | 'uploading' | 'saving' | 'done'
 type Preview = PageImage & { url: string }
 
-function ReplaceDialog({ uploadFile, pdfjsPath, maxBytes, maxPages, publish, onClose }: ReplaceDialogProps) {
+function ReplaceDialog({
+  uploadFile,
+  pdfjsPath,
+  maxBytes,
+  maxPages,
+  mayPublish,
+  publish,
+  onClose,
+}: ReplaceDialogProps) {
   const [phase, setPhaseState] = useState<Phase>('idle')
   const [file, setFile] = useState<File | null>(null)
   const [doublePages, setDoublePages] = useState<boolean>()
@@ -238,6 +257,7 @@ function ReplaceDialog({ uploadFile, pdfjsPath, maxBytes, maxPages, publish, onC
 
   const publishNow = async () => {
     if (phaseRef.current !== 'ready' || !file || !pages || doublePages === undefined) return
+    if (!mayPublish()) return
     const { signal } = (job.current = new AbortController())
     setError('')
     setPhase('uploading')

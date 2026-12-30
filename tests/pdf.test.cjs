@@ -600,6 +600,27 @@ test('after a failed first save on 0.0.x the built-in document is still the prev
   assert.deepEqual([shown(page.held()).previous, shown(page.held()).hasPrevious], [null, true])
 })
 
+test('publishing with no loaded document asks first, and a refusal sends nothing', async t => {
+  const page = await mount(t, { value: null })
+  await page.press('Replace PDF')
+  await page.pick()
+  page.answer = false
+  await page.press('Publish')
+  assert.match(page.confirms[0], /No saved document has loaded.*reload/)
+  assert.deepEqual([page.uploads, page.writes], [[], []])
+  page.answer = true
+  await page.press('Publish')
+  assert.equal(shown(page.held()).current.name, 'new.pdf')
+})
+
+test('publishing over a loaded document asks nothing', async t => {
+  const page = await mount(t)
+  await page.press('Replace PDF')
+  await page.pick()
+  await page.press('Publish')
+  assert.deepEqual([page.confirms, shown(page.held()).previous.name], [[], 'old.pdf'])
+})
+
 test('a save that never answers can be closed, without claiming it was cancelled', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const page = await mount(t, { save: () => new Promise(() => {}) })
