@@ -1,6 +1,6 @@
 {
   "name": "@editable-ui/pdf",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "license": "MIT",
   "files": ["dist"],
   "description": "Replace a PDF and its page images from the site, for editable-ui",
