@@ -104,6 +104,14 @@ test('restore swaps current and previous, including the built-in document', () =
   assert.equal(restoreState(EMPTY_STATE), EMPTY_STATE)
 })
 
+test('publishing the live document again keeps the previous one', () => {
+  const { publishState, EMPTY_STATE } = loadSource('rules')
+  const published = publishState(publishState(EMPTY_STATE, doc('a')), doc('b'))
+  assert.deepEqual(publishState(published, doc('b')), published)
+  // The same PDF laid out another way is another document.
+  assert.deepEqual(publishState(published, doc('b', { doublePages: true })).previous, doc('b'))
+})
+
 const sheet = (width, height) => ({ width, height })
 const order = (sheets, double) =>
   loadSource('rules').planPages(sheets, double).map(({ sheet, half }) => `${sheet}${half ? half[0] : ''}`)
@@ -551,26 +559,8 @@ test('the README names the pdf.js version under test and only files it has', () 
   for (const file of copied) assert.ok(fs.existsSync(path.join(installed, file)), file)
 })
 
-// The two ways core changes its context: 0.0.x before the save, current core only after it succeeded.
-function fakeCore(kind, before, save) {
-  const core = { held: before, writes: [] }
-  core.write = async value => {
-    core.writes.push(value)
-    if (kind === '0.0.x') core.held = value
-    await save(core.writes.length)
-    core.held = value
-  }
-  core.read = async () => core.held
-  return core
-}
-
 const failFirst = call => {
   if (call === 1) throw new Error('save failed')
-}
-const next = saved(doc('b'), doc('a'), true)
-const failedSave = async (core, raw) => {
-  const { saveState } = loadSource('publish')
-  return saveState(core.write, core.read, raw, next).then(() => assert.fail('the save went through'), error => error)
 }
 
 // The README's route, run by a plain Node server, with small limits and an admin who is let in.
@@ -635,42 +625,26 @@ test("the README's upload route drops a body that never ends", async t => {
   assert.equal(await send({}, ['%PDF-'], false), 'closed')
 })
 
-test('a failed save puts the stored value back when core 0.0.x already shows the new one', async () => {
-  const core = fakeCore('0.0.x', saved(doc('a')), failFirst)
-  const error = await failedSave(core, saved(doc('a')))
-  assert.deepEqual([error.message, error.putBack], ['save failed', true])
-  assert.deepEqual(core.writes, [next, saved(doc('a'))])
+test('a save that fails, or answers in time, is never reported as late', async () => {
+  const { saveState, SaveError } = loadSource('publish')
+  let late = 0
+  await saveState(Promise.resolve(), () => late++, 50)
+  await assert.rejects(
+    saveState(Promise.reject(new Error('save failed')), () => late++, 50),
+    error => error instanceof SaveError && error.message === 'save failed'
+  )
+  assert.equal(late, 0)
 })
 
-test('current core changed nothing, so a failed save writes nothing that could undo another publish', async () => {
-  const core = fakeCore('current', saved(doc('a')), failFirst)
-  const error = await failedSave(core, saved(doc('a')))
-  assert.equal(error.putBack, false)
-  assert.deepEqual(core.writes, [next])
-})
-
-test('a value this tab never loaded is not replaced by an empty one', async () => {
-  const core = fakeCore('0.0.x', undefined, failFirst)
-  const error = await failedSave(core, undefined)
-  assert.equal(error.putBack, false)
-  assert.deepEqual(core.writes, [next])
-})
-
-test('a roll-back that fails too reports the save error and leaves the outcome unknown', async t => {
-  const logged = t.mock.method(console, 'error', () => {})
-  const core = fakeCore('0.0.x', saved(doc('a')), call => {
-    throw new Error(call === 1 ? 'first' : 'second')
-  })
-  const error = await failedSave(core, saved(doc('a')))
-  assert.deepEqual([error.message, error.putBack], ['first', false])
-  assert.equal(logged.mock.calls[0].arguments[1].message, 'second')
-})
-
-test('a save that never answers is given up on, without a roll-back', async () => {
+test('a save given up on is still heard when it lands', async () => {
   const { saveState } = loadSource('publish')
-  const core = fakeCore('0.0.x', saved(doc('a')), () => new Promise(() => {}))
-  await assert.rejects(saveState(core.write, core.read, saved(doc('a')), next, 5), /did not answer/)
-  assert.deepEqual(core.writes, [next])
+  let land
+  let late = 0
+  await assert.rejects(saveState(new Promise(resolve => (land = resolve)), () => late++, 5), /did not answer/)
+  assert.equal(late, 0)
+  land()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(late, 1)
 })
 
 // The dialog in a DOM, with a stand-in for the conversion and for the provider.
@@ -699,7 +673,7 @@ async function mount(t, { core = 'current', value = saved(doc('old')), save = ()
       page.writes.push(written)
       const show = () => setState(old => ({ ...old, [key]: { value: written } }))
       if (core === '0.0.x') show()
-      await save(page.writes.length)
+      await save(page.writes.length, written)
       if (core === 'current') show()
     }
     return React.createElement(Context.Provider, { value: { isAdmin: true, content, setContent } }, children)
@@ -737,6 +711,12 @@ async function mount(t, { core = 'current', value = saved(doc('old')), save = ()
     await React.act(async () => page.find(text).click())
     await settle()
   }
+  page.alert = () => window.document.querySelector('[role="alert"]')?.textContent
+  // Past the save's time limit. Needs mocked timers.
+  page.expire = async () => {
+    await React.act(async () => t.mock.timers.tick(30_000))
+    await settle()
+  }
   page.pick = async (name = 'new.pdf') => {
     const input = window.document.querySelector('input[type="file"]')
     Object.defineProperty(input, 'files', { configurable: true, value: [new File(['%PDF-'], name, { type: 'application/pdf' })] })
@@ -764,10 +744,10 @@ for (const core of ['current', '0.0.x']) {
     await page.press('Replace PDF')
     await page.pick()
     await page.press('Publish')
-    assert.match(page.text(), core === 'current'
-      ? /could not be confirmed: save failed\. Reload the page/
-      : /save failed\. The published document has not changed/)
-    assert.equal(shown(page.held()).current.name, 'old.pdf')
+    assert.match(page.alert(), /^Publish could not be confirmed: save failed\. Press Publish to try again, or reload/)
+    // 0.0.x goes on showing what it could not save; nothing is written back over it.
+    assert.equal(shown(page.held()).current.name, core === 'current' ? 'old.pdf' : 'new.pdf')
+    assert.equal(page.writes.length, 1)
     await page.press('Publish')
     assert.match(page.text(), /Visitors now see the new document/)
     assert.deepEqual([shown(page.held()).current.name, shown(page.held()).previous.name], ['new.pdf', 'old.pdf'])
@@ -793,7 +773,7 @@ test('publishing with no loaded document asks first, and a refusal sends nothing
   await page.pick()
   page.answer = false
   await page.press('Publish')
-  assert.match(page.confirms[0], /No saved document has loaded.*reload/)
+  assert.match(page.confirms[0], /first PDF published here\?.*reload the page first/)
   assert.deepEqual([page.uploads, page.writes], [[], []])
   page.answer = true
   await page.press('Publish')
@@ -902,3 +882,131 @@ test('a restore whose save fails says the outcome is unknown', async t => {
   await page.press('Restore previous')
   assert.equal(shown(page.held()).current.name, 'older.pdf')
 })
+
+test('on 0.0.x a failed save writes nothing back over a newer live document', async t => {
+  // This tab still holds x; another admin has published y since it was opened.
+  let live = saved(doc('y'))
+  const page = await mount(t, {
+    core: '0.0.x',
+    value: saved(doc('x')),
+    save: (call, written) => {
+      failFirst(call)
+      live = written
+    },
+  })
+  await page.press('Replace PDF')
+  await page.pick()
+  await page.press('Publish')
+  assert.equal(live, saved(doc('y')))
+  assert.equal(page.writes.length, 1)
+  assert.doesNotMatch(page.text(), /has not changed/)
+})
+
+// Each save waits until the test answers it.
+function pendingSaves() {
+  const calls = []
+  return { calls, save: () => new Promise((resolve, reject) => calls.push({ resolve, reject })) }
+}
+const restorable = saved(doc('old'), doc('older'), true)
+const names = page => [shown(page.held()).current.name, shown(page.held()).previous.name]
+
+for (const core of ['current', '0.0.x']) {
+  const slow = async (t, value) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const saves = pendingSaves()
+    const page = await mount(t, { core, value, save: saves.save })
+    const answer = async (index, error) => {
+      error ? saves.calls[index].reject(error) : saves.calls[index].resolve()
+      await page.settle()
+    }
+    return { page, answer }
+  }
+
+  test(`with ${core} core, a publish that lands after the limit ends as published`, async t => {
+    const { page, answer } = await slow(t)
+    await page.press('Replace PDF')
+    await page.pick()
+    await page.press('Publish')
+    await page.expire()
+    assert.match(page.alert(), /could not be confirmed/)
+    await answer(0)
+    assert.match(page.text(), /Visitors now see the new document/)
+    assert.equal(page.alert(), undefined)
+    assert.equal(page.find('Publish'), undefined)
+    assert.equal(document.activeElement, page.find('Close'))
+    assert.deepEqual(names(page), ['new.pdf', 'old.pdf'])
+    assert.equal(page.writes.length, 1)
+  })
+
+  test(`with ${core} core, a restore that lands after the limit ends as restored`, async t => {
+    const { page, answer } = await slow(t, restorable)
+    await page.press('Restore previous')
+    assert.equal(page.find('Replace PDF').getAttribute('aria-disabled'), 'true')
+    await page.expire()
+    assert.equal(page.find('Replace PDF').getAttribute('aria-disabled'), 'false')
+    assert.match(page.alert(), /Restore could not be confirmed/)
+    await answer(0)
+    assert.match(page.text(), /Previous document restored\./)
+    assert.equal(page.alert(), undefined)
+    assert.deepEqual(names(page), ['older.pdf', 'old.pdf'])
+    assert.equal(page.writes.length, 1)
+  })
+
+  test(`with ${core} core, a publish that lands during its retry is a success although the retry fails`, async t => {
+    const { page, answer } = await slow(t)
+    await page.press('Replace PDF')
+    await page.pick()
+    await page.press('Publish')
+    await page.expire()
+    await page.press('Publish')
+    await answer(0)
+    await answer(1, new Error('save failed'))
+    assert.match(page.text(), /Visitors now see the new document/)
+    assert.equal(page.alert(), undefined)
+    assert.deepEqual(names(page), ['new.pdf', 'old.pdf'])
+    assert.equal(page.writes.length, 2)
+  })
+
+  test(`with ${core} core, a restore that lands during its retry is a success although the retry fails`, async t => {
+    const { page, answer } = await slow(t, restorable)
+    await page.press('Restore previous')
+    await page.expire()
+    await page.press('Restore previous')
+    await answer(0)
+    await answer(1, new Error('save failed'))
+    assert.match(page.text(), /Previous document restored\./)
+    assert.equal(page.alert(), undefined)
+    assert.deepEqual(names(page), ['older.pdf', 'old.pdf'])
+    assert.equal(page.writes.length, 2)
+  })
+
+  test(`with ${core} core, an older save that lands first is the previous of the next publish`, async t => {
+    const { page, answer } = await slow(t)
+    await page.press('Replace PDF')
+    await page.pick()
+    await page.press('Publish')
+    await page.expire()
+    await page.pick('other.pdf')
+    await page.press('Publish')
+    await answer(0)
+    await answer(1, new Error('save failed'))
+    await page.press('Publish')
+    await answer(2)
+    assert.deepEqual(names(page), ['other.pdf', 'new.pdf'])
+  })
+
+  test(`with ${core} core, late saves of a replaced file do not mark the next one published`, async t => {
+    const { page, answer } = await slow(t)
+    await page.press('Replace PDF')
+    await page.pick()
+    await page.press('Publish')
+    await page.expire()
+    await page.press('Publish')
+    await page.expire()
+    await page.pick('other.pdf')
+    await answer(0)
+    await answer(1)
+    assert.match(page.text(), /ready\. Nothing is published yet/)
+    assert.ok(page.find('Publish'))
+  })
+}

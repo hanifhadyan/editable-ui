@@ -199,9 +199,9 @@ Serve `UPLOAD_DIR` at `/uploads` with your web server or a route, or store the f
 - "Restore previous" goes one step back.
 - Files are sent three at a time. After one fails, the others get 10 seconds to finish.
 - Files from a failed or cancelled publish, and versions older than the previous one, stay on the server. The exception: `@editable-ui/next` with a storage adapter that cleans up deletes unused page images that the adapter itself stored.
-- A save with no answer after 30 seconds, or one that fails, may or may not have reached the server. The message says so: reload the page to check.
+- A save with no answer after 30 seconds, or one that fails, may or may not have reached the server. The message says so: reload the page to check. A save that answers after the 30 seconds is then reported as done, if the dialog or button is still there.
 - The last save wins. An admin whose page was opened before another admin published replaces that publish, and "Restore previous" does not bring it back. Reload before publishing when several people edit.
 - The component cannot tell whether the content has loaded. When it holds no saved document it asks before publishing; an old `initialContent` is not noticed.
-- On `@editable-ui/core` 0.0.x the provider shows a value before it is saved. After a failed save the component writes back the document it had, which can undo a publish made elsewhere since the page was loaded.
+- On `@editable-ui/core` 0.0.x the provider shows a value before it is saved. After a failed save that tab keeps showing the unsaved document until it is reloaded; nothing is written back. The component remembers what was saved before only while it stays on the page: if it is removed (for example by following a link inside the app) and you publish again without reloading, "Restore previous" offers the unsaved document.
 - Addresses that are not root-relative or `https:` are refused, including `http:`.
 - A host's request size limit applies to the upload route (Vercel functions accept about 4.5 MB).

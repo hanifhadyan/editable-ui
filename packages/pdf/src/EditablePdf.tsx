@@ -38,11 +38,6 @@ function PdfControls({
   latest.current = { content, setContent }
   // core 0.0.x keeps showing a value whose save failed. The next save builds on the one before it.
   const unsaved = useRef<{ value: string; base: string | undefined }>()
-  const awaitingRender = useRef<(() => void)[]>([])
-  const [, setRenders] = useState(0)
-  useEffect(() => {
-    awaitingRender.current.splice(0).forEach(done => done())
-  })
 
   if (!isAdmin) return null
 
@@ -52,29 +47,26 @@ function PdfControls({
     return unsaved.current && raw === unsaved.current.value ? unsaved.current.base : raw
   }
 
-  const save = async (change: (state: PdfState) => PdfState) => {
+  // `onLate` is called when a save that was given up on lands after all.
+  const save = async (change: (state: PdfState) => PdfState, onLate: () => void) => {
     const raw = stored()
     const state = parseState(raw) ?? EMPTY_STATE
     const next = change(state)
     if (next === state) throw new Error('there is nothing to go back to. Reload the page')
     const value = JSON.stringify(next)
     unsaved.current = { value, base: raw }
-    await saveState(
-      written =>
-        latest.current.setContent(contentKey, written, 'attribute').then(() => {
-          // Runs for an answer that comes after the wait was given up, too.
-          if (unsaved.current?.value === written) unsaved.current = undefined
-        }),
-      async () => {
-        await new Promise<void>(resolve => {
-          awaitingRender.current.push(resolve)
-          setRenders(count => count + 1)
-        })
-        return held()
-      },
-      raw,
-      value
-    )
+    const work = latest.current.setContent(contentKey, value, 'attribute').then(() => {
+      // Runs for an answer that comes after the wait was given up, too.
+      if (unsaved.current?.value === value) unsaved.current = undefined
+      // An earlier save landed: the site holds it now, so the later unsaved one builds on it.
+      else if (unsaved.current) unsaved.current.base = value
+    })
+    try {
+      await saveState(work, onLate)
+    } catch (cause) {
+      // Nothing left unsaved: an earlier try of this same value landed meanwhile.
+      if (unsaved.current) throw cause
+    }
   }
 
   // No value can mean that nothing is published, or that the content has not loaded. Publishing over
@@ -82,8 +74,8 @@ function PdfControls({
   const mayPublish = () =>
     stored() !== undefined ||
     window.confirm(
-      'No saved document has loaded for this page. If one was published before, press Cancel and reload, ' +
-        'or "Restore previous" will not bring it back. Publish anyway?'
+      'Is this the first PDF published here? Press OK to publish. If not, press Cancel and reload the page ' +
+        'first, so the current document can be restored later.'
     )
 
   const restore = async () => {
@@ -93,9 +85,13 @@ function PdfControls({
     setRestoring(true)
     setError('')
     setStatus('Restoring…')
-    try {
-      await save(restoreState)
+    const restored = () => {
+      setError('')
       setStatus('Previous document restored.')
+    }
+    try {
+      await save(restoreState, restored)
+      restored()
     } catch (cause) {
       setStatus('')
       setError(failureText('Restore', cause))
@@ -110,7 +106,8 @@ function PdfControls({
       <button
         ref={buttonRef}
         type="button"
-        style={buttonStyle}
+        style={dimmed(buttonStyle, restoring)}
+        aria-disabled={restoring}
         onClick={() => {
           if (restoreRunning.current) return
           setStatus('')
@@ -135,7 +132,7 @@ function PdfControls({
           maxBytes={maxBytes}
           maxPages={maxPages}
           mayPublish={mayPublish}
-          publish={doc => save(state => publishState(state, doc))}
+          publish={(doc, onLate) => save(state => publishState(state, doc), onLate)}
           onClose={() => {
             setOpen(false)
             buttonRef.current?.focus()
@@ -152,7 +149,7 @@ interface ReplaceDialogProps {
   maxBytes: number
   maxPages: number
   mayPublish: () => boolean
-  publish: (doc: PdfDocument) => Promise<void>
+  publish: (doc: PdfDocument, onLate: () => void) => Promise<void>
   onClose: () => void
 }
 
@@ -258,8 +255,6 @@ function ReplaceDialog({
 
   const pick = (event: React.ChangeEvent<HTMLInputElement>) => {
     const picked = event.target.files?.[0]
-    // Cleared so that choosing the same file again is a change too.
-    event.target.value = ''
     if (!picked) return
     const source = picked.type === 'application/pdf'
       ? picked
@@ -271,27 +266,37 @@ function ReplaceDialog({
   const publishNow = async () => {
     if (phaseRef.current !== 'ready' || !file || !pages?.length || doublePages === undefined) return
     if (!mayPublish()) return
+    // An earlier try that lands late must no longer speak for the dialog.
+    job.current?.abort()
     const { signal } = (job.current = new AbortController())
     setError('')
     setPhase('uploading')
     const files = [file, ...pages.map(page => page.file)]
+    const published = () => {
+      if (signal.aborted) return
+      setError('')
+      setPhase('done')
+      closeRef.current?.focus()
+    }
     try {
       const [pdf, ...sources] = await uploadAll(files, uploadFile, uploaded.current, signal, done => {
         if (!signal.aborted) setProgress({ done, total: files.length })
       })
       if (signal.aborted) return
       setPhase('saving')
-      await publish({
-        pdf,
-        name: file.name,
-        doublePages,
-        pages: pages.map(({ width, height }, index) => ({ src: sources[index], width, height })),
-      })
-      setPhase('done')
-      closeRef.current?.focus()
+      await publish(
+        {
+          pdf,
+          name: file.name,
+          doublePages,
+          pages: pages.map(({ width, height }, index) => ({ src: sources[index], width, height })),
+        },
+        published
+      )
+      published()
     } catch (cause) {
       if (signal.aborted) return
-      setError(`${failureText('Publish', cause)} Press Publish to try again.`)
+      setError(failureText('Publish', cause))
       setPhase('ready')
     }
   }
@@ -343,7 +348,17 @@ function ReplaceDialog({
       onClose={finish}
     >
       <p style={{ margin: '0 0 12px', fontWeight: 600 }}>Replace PDF</p>
-      <input type="file" accept="application/pdf,.pdf" aria-label="PDF file" disabled={busy} onChange={pick} />
+      <input
+        type="file"
+        accept="application/pdf,.pdf"
+        aria-label="PDF file"
+        disabled={busy}
+        // Cleared before the picker opens, so the same file is a change too and its name stays shown.
+        onClick={event => {
+          event.currentTarget.value = ''
+        }}
+        onChange={pick}
+      />
       {file && doublePages !== undefined && phase !== 'done' && (
         <label style={{ display: 'block', marginTop: 8 }}>
           <input
@@ -406,11 +421,18 @@ function ReplaceDialog({
 
 const messageOf = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
 
-/** Only a failure before the save, or a completed roll-back, is known to have left visitors alone. */
-const failureText = (action: 'Publish' | 'Restore', cause: unknown) =>
-  cause instanceof SaveError && !cause.putBack
-    ? `${action} could not be confirmed: ${cause.message}. Reload the page to see what visitors get.`
-    : `${action} failed: ${messageOf(cause)}. The published document has not changed.`
+/** Only a failure before the save is known to have left visitors alone. */
+const failureText = (action: 'Publish' | 'Restore', cause: unknown) => {
+  if (!(cause instanceof SaveError)) {
+    const retry = action === 'Publish' ? ' Press Publish to try again.' : ''
+    return `${action} failed: ${messageOf(cause)}. The published document has not changed.${retry}`
+  }
+  const next =
+    action === 'Publish'
+      ? 'Press Publish to try again, or reload to check what visitors get (you will need to choose the file again).'
+      : 'Reload the page to see what visitors get.'
+  return `${action} could not be confirmed: ${cause.message}. ${next}`
+}
 
 const buttonStyle: React.CSSProperties = {
   padding: '8px 12px',

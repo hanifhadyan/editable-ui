@@ -62,50 +62,25 @@ export async function uploadAll(
 
 const SAVE_TIMEOUT = 30_000
 
-/** A save that did not go through. Unless `putBack`, the stored value may be the new one or the old one. */
-export class SaveError extends Error {
-  constructor(message: string, readonly putBack: boolean) {
-    super(message)
-  }
-}
+/** A save that is not confirmed: the stored value may be the new one or the old one. */
+export class SaveError extends Error {}
 
 /**
- * Saves `value` over `raw`. `read` gives what the context holds once React has caught up.
- * A save with no answer is given up on, not cancelled.
+ * Waits for a save, but not for ever. It is given up on, not cancelled, so `onLate` is called if it
+ * lands after all. A failed save is never undone: that write could replace a newer publish.
  */
-export async function saveState(
-  write: (value: string) => Promise<void>,
-  read: () => Promise<string | undefined>,
-  raw: string | undefined,
-  value: string,
-  timeout = SAVE_TIMEOUT
-): Promise<void> {
-  const noAnswer = new Error('the site did not answer in time')
-  const bounded = (work: Promise<void>) => {
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const late = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(noAnswer), timeout)
-    })
-    return Promise.race([work, late]).finally(() => clearTimeout(timer))
-  }
-
+export async function saveState(work: Promise<void>, onLate: () => void, timeout = SAVE_TIMEOUT): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('the site did not answer in time')), timeout)
+  })
   try {
-    await bounded(write(value))
+    await Promise.race([work, late])
   } catch (cause) {
-    let putBack = false
-    // core 0.0.x shows the new value before it saves, and only then is there something to undo: after
-    // current core's failure, writing the old value could undo another admin's publish. An unanswered
-    // save is left alone, as it could still land after the roll-back.
-    // shortcut: the 0.0.x roll-back writes this tab's copy, so it can undo a newer publish; needs a
-    // conditional write in core.
-    if (cause !== noAnswer && raw !== undefined && raw !== value && (await read()) === value) {
-      try {
-        await bounded(write(raw))
-        putBack = true
-      } catch (rollback) {
-        console.error('[editable-ui] Could not put the previous document back', rollback)
-      }
-    }
-    throw new SaveError(cause instanceof Error ? cause.message : String(cause), putBack)
+    // After a failure `work` is rejected already, so only a save that outlived the limit gets here.
+    work.then(onLate, () => {})
+    throw new SaveError(cause instanceof Error ? cause.message : String(cause))
+  } finally {
+    clearTimeout(timer)
   }
 }

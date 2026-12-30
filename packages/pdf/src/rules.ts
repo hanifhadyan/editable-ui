@@ -76,6 +76,8 @@ export function parsePdfDocument(value: unknown): PdfDocument | null {
 }
 
 export function publishState(state: PdfState, next: PdfDocument): PdfState {
+  // Sent again after a save that had landed after all: what was live before it stays restorable.
+  if (JSON.stringify(next) === JSON.stringify(state.current)) return { ...state, current: next }
   return { v: 1, current: next, previous: state.current, hasPrevious: true }
 }
 
