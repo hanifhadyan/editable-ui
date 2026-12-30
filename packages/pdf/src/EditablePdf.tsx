@@ -411,6 +411,7 @@ function ReplaceDialog({
         accept="application/pdf,.pdf"
         aria-label="PDF file"
         disabled={busy}
+        style={{ maxWidth: '100%' }}
         // Cleared before the picker opens, so the same file is a change too and its name stays shown.
         onClick={event => {
           event.currentTarget.value = ''
