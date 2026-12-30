@@ -1,0 +1,380 @@
+import React, { useEffect, useRef, useState } from 'react'
+import { useEditableContext } from '@editable-ui/core'
+import { convertPdf, loadPdfjs, type PageImage } from './convert'
+import { saveState, uploadAll, type UploadFile } from './publish'
+import { EMPTY_STATE, parseState, publishState, restoreState, type PdfDocument, type PdfState } from './rules'
+
+export interface EditablePdfProps {
+  contentKey: string
+  /** Stores one file and resolves with its root-relative or https address. */
+  uploadFile: UploadFile
+  /** Folder the site serves the pdf.js files from, for example `/pdfjs`. */
+  pdfjsPath: string
+  maxBytes?: number
+  maxPages?: number
+}
+
+export function EditablePdf({
+  contentKey,
+  uploadFile,
+  pdfjsPath,
+  maxBytes = 25 * 1024 * 1024,
+  maxPages = 150,
+}: EditablePdfProps) {
+  const { isAdmin, content, setContent } = useEditableContext()
+  const [open, setOpen] = useState(false)
+  const [status, setStatus] = useState('')
+  const [error, setError] = useState('')
+  const [restoring, setRestoring] = useState(false)
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  const restoreRunning = useRef(false)
+  // Uploads take minutes: a save must build on the content of that moment, not of the click.
+  const latest = useRef({ content, setContent })
+  latest.current = { content, setContent }
+
+  if (!isAdmin) return null
+
+  const save = (change: (state: PdfState) => PdfState) => {
+    const raw = latest.current.content[contentKey]?.value
+    return saveState(
+      value => latest.current.setContent(contentKey, value, 'attribute'),
+      raw,
+      change(parseState(raw) ?? EMPTY_STATE)
+    )
+  }
+
+  const restore = async () => {
+    if (restoreRunning.current) return
+    if (!window.confirm('Restore the previous document? Visitors will see it at once.')) return
+    restoreRunning.current = true
+    setRestoring(true)
+    setError('')
+    setStatus('Restoring…')
+    try {
+      await save(restoreState)
+      setStatus('Previous document restored.')
+    } catch (cause) {
+      setStatus('')
+      setError(`Could not restore: ${messageOf(cause)}`)
+    } finally {
+      restoreRunning.current = false
+      setRestoring(false)
+    }
+  }
+
+  return (
+    <span style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+      <button
+        ref={buttonRef}
+        type="button"
+        style={buttonStyle}
+        onClick={() => {
+          if (restoreRunning.current) return
+          setStatus('')
+          setError('')
+          setOpen(true)
+        }}
+      >
+        Replace PDF
+      </button>
+      {parseState(content[contentKey]?.value)?.hasPrevious && (
+        // aria-disabled, unlike disabled, leaves the focus where it is.
+        <button type="button" style={quietStyle} aria-disabled={restoring} onClick={restore}>
+          Restore previous
+        </button>
+      )}
+      <span role="status">{status}</span>
+      {error && <span role="alert" style={errorStyle}>{error}</span>}
+      {open && (
+        <ReplaceDialog
+          uploadFile={uploadFile}
+          pdfjsPath={pdfjsPath}
+          maxBytes={maxBytes}
+          maxPages={maxPages}
+          publish={doc => save(state => publishState(state, doc))}
+          onClose={() => {
+            setOpen(false)
+            buttonRef.current?.focus()
+          }}
+        />
+      )}
+    </span>
+  )
+}
+
+interface ReplaceDialogProps {
+  uploadFile: UploadFile
+  pdfjsPath: string
+  maxBytes: number
+  maxPages: number
+  publish: (doc: PdfDocument) => Promise<void>
+  onClose: () => void
+}
+
+type Phase = 'idle' | 'preparing' | 'ready' | 'uploading' | 'saving' | 'done'
+type Preview = PageImage & { url: string }
+
+function ReplaceDialog({ uploadFile, pdfjsPath, maxBytes, maxPages, publish, onClose }: ReplaceDialogProps) {
+  const [phase, setPhaseState] = useState<Phase>('idle')
+  const [file, setFile] = useState<File | null>(null)
+  const [doublePages, setDoublePages] = useState<boolean>()
+  const [pages, setPages] = useState<Preview[] | null>(null)
+  const [progress, setProgress] = useState({ done: 0, total: 0 })
+  const [error, setError] = useState('')
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const closeRef = useRef<HTMLButtonElement>(null)
+  // Read by event handlers, which must see the phase before React renders it.
+  const phaseRef = useRef<Phase>('idle')
+  // The conversion or upload in progress; aborting it makes its late results count for nothing.
+  const job = useRef<AbortController | null>(null)
+  const uploaded = useRef(new Map<File, string>())
+  const previewUrls = useRef<string[]>([])
+
+  const setPhase = (next: Phase) => {
+    phaseRef.current = next
+    setPhaseState(next)
+  }
+
+  const dropPreview = () => {
+    previewUrls.current.forEach(url => URL.revokeObjectURL(url))
+    previewUrls.current = []
+    setPages(null)
+  }
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (dialog && !dialog.open) dialog.showModal()
+    return () => {
+      job.current?.abort()
+      previewUrls.current.forEach(url => URL.revokeObjectURL(url))
+    }
+  }, [])
+
+  const busy = phase === 'uploading' || phase === 'saving'
+
+  useEffect(() => {
+    if (!busy) return
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [busy])
+
+  const prepare = async (source: File, double?: boolean) => {
+    job.current?.abort()
+    const { signal } = (job.current = new AbortController())
+    dropPreview()
+    setDoublePages(double)
+    setError('')
+    setProgress({ done: 0, total: 0 })
+    setPhase('preparing')
+    try {
+      const result = await convertPdf({
+        file: source,
+        maxBytes,
+        maxPages,
+        doublePages: double,
+        signal,
+        onProgress: (done, total) => {
+          if (!signal.aborted) setProgress({ done, total })
+        },
+        load: () => loadPdfjs(pdfjsPath),
+      })
+      if (signal.aborted) return
+      const previews = result.pages.map(page => ({ ...page, url: URL.createObjectURL(page.file) }))
+      previewUrls.current = previews.map(page => page.url)
+      setPages(previews)
+      setDoublePages(result.doublePages)
+      setPhase('ready')
+    } catch (cause) {
+      if (signal.aborted) return
+      setError(messageOf(cause))
+      setPhase('idle')
+    }
+  }
+
+  const pick = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const picked = event.target.files?.[0]
+    // Cleared so that choosing the same file again is a change too.
+    event.target.value = ''
+    if (!picked) return
+    const source = picked.type === 'application/pdf'
+      ? picked
+      : new File([picked], picked.name, { type: 'application/pdf' })
+    setFile(source)
+    void prepare(source)
+  }
+
+  const publishNow = async () => {
+    if (phaseRef.current !== 'ready' || !file || !pages || doublePages === undefined) return
+    const { signal } = (job.current = new AbortController())
+    setError('')
+    setPhase('uploading')
+    const files = [file, ...pages.map(page => page.file)]
+    try {
+      const [pdf, ...sources] = await uploadAll(files, uploadFile, uploaded.current, signal, done => {
+        if (!signal.aborted) setProgress({ done, total: files.length })
+      })
+      if (signal.aborted) return
+      setPhase('saving')
+      await publish({
+        pdf,
+        name: file.name,
+        doublePages,
+        pages: pages.map(({ width, height }, index) => ({ src: sources[index], width, height })),
+      })
+      setPhase('done')
+      closeRef.current?.focus()
+    } catch (cause) {
+      if (signal.aborted) return
+      setError(`Publish failed: ${messageOf(cause)}. The published document has not changed. Press Publish to try again.`)
+      setPhase('ready')
+    }
+  }
+
+  const finish = () => {
+    job.current?.abort()
+    dialogRef.current?.close()
+    onClose()
+  }
+
+  const requestClose = () => {
+    // A save cannot be called back, so wait for its answer.
+    if (phaseRef.current === 'saving') return
+    if (phaseRef.current === 'uploading' && !window.confirm('Stop the upload and close? Nothing will be published.')) {
+      return
+    }
+    finish()
+  }
+
+  const count = pages ? `${pages.length} ${pages.length === 1 ? 'page' : 'pages'}` : ''
+  const statusText = {
+    idle: '',
+    preparing: progress.total
+      ? `Preparing page ${Math.min(progress.done + 1, progress.total)} of ${progress.total}…`
+      : 'Reading the PDF…',
+    ready: `${count} ready. Nothing is published yet.`,
+    uploading: `Uploading: ${progress.done} of ${progress.total} files sent…`,
+    saving: 'Saving…',
+    done: 'Published. Visitors now see the new document.',
+  }[phase]
+
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-label="Replace PDF"
+      style={dialogStyle}
+      onKeyDown={event => {
+        if (event.key !== 'Escape') return
+        // Left to the browser, a second Escape closes the dialog without asking.
+        event.preventDefault()
+        requestClose()
+      }}
+      onCancel={event => {
+        // A file input sends its own "cancel", which bubbles, when its picker is dismissed.
+        if (event.target !== event.currentTarget) return
+        event.preventDefault()
+        requestClose()
+      }}
+      onClose={finish}
+    >
+      <p style={{ margin: '0 0 12px', fontWeight: 600 }}>Replace PDF</p>
+      <input type="file" accept="application/pdf,.pdf" aria-label="PDF file" disabled={busy} onChange={pick} />
+      {file && doublePages !== undefined && (
+        <label style={{ display: 'block', marginTop: 8 }}>
+          <input
+            type="checkbox"
+            checked={doublePages}
+            disabled={busy}
+            onChange={event => void prepare(file, event.target.checked)}
+          />{' '}
+          Double pages
+        </label>
+      )}
+      <p role="status" style={{ margin: '8px 0' }}>{statusText}</p>
+      {(phase === 'preparing' || phase === 'uploading') && progress.total > 0 && (
+        <progress
+          aria-label={phase === 'uploading' ? 'Upload progress' : 'Preparation progress'}
+          value={progress.done}
+          max={progress.total}
+          style={{ width: '100%' }}
+        />
+      )}
+      {error && <p role="alert" style={errorStyle}>{error}</p>}
+      {pages && file && (
+        <>
+          <p style={{ margin: '8px 0', overflowWrap: 'anywhere' }}>{count} · {file.name}</p>
+          <ol aria-label="Page preview" tabIndex={0} style={previewStyle}>
+            {pages.map((page, index) => (
+              <li key={page.url}>
+                <img
+                  src={page.url}
+                  alt={`Page ${index + 1}`}
+                  width={page.width}
+                  height={page.height}
+                  style={{ width: '100%', height: 'auto', display: 'block', border: '1px solid #ddd' }}
+                />
+                <span aria-hidden="true">{index + 1}</span>
+              </li>
+            ))}
+          </ol>
+        </>
+      )}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 12 }}>
+        {pages && phase !== 'done' && (
+          <button type="button" style={buttonStyle} aria-disabled={busy} onClick={publishNow}>
+            Publish
+          </button>
+        )}
+        <button ref={closeRef} type="button" style={quietStyle} aria-disabled={phase === 'saving'} onClick={requestClose}>
+          {phase === 'done' ? 'Close' : 'Cancel'}
+        </button>
+      </div>
+    </dialog>
+  )
+}
+
+const messageOf = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
+
+const buttonStyle: React.CSSProperties = {
+  padding: '8px 12px',
+  background: '#000',
+  color: '#fff',
+  border: 'none',
+  borderRadius: 6,
+  cursor: 'pointer',
+  fontSize: 14,
+}
+
+const quietStyle: React.CSSProperties = { ...buttonStyle, background: '#eee', color: '#333' }
+
+const errorStyle: React.CSSProperties = { color: '#b00020', margin: '8px 0' }
+
+const dialogStyle: React.CSSProperties = {
+  boxSizing: 'border-box',
+  width: 'min(900px, calc(100% - 16px))',
+  maxHeight: 'calc(100% - 16px)',
+  padding: 16,
+  border: '1px solid #ddd',
+  borderRadius: 8,
+  boxShadow: '0 4px 20px rgba(0,0,0,0.15)',
+  background: '#fff',
+  color: '#000',
+  textAlign: 'left',
+  fontSize: 14,
+}
+
+const previewStyle: React.CSSProperties = {
+  display: 'grid',
+  gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))',
+  alignItems: 'start',
+  gap: 8,
+  maxHeight: '50vh',
+  overflow: 'auto',
+  margin: 0,
+  padding: 0,
+  listStyle: 'none',
+  textAlign: 'center',
+}

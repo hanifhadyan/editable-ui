@@ -170,6 +170,209 @@ test('closing stops the remaining uploads', async () => {
   assert.equal(started.length, 1)
 })
 
+const wide = { width: 1000, height: 500 }
+const tall = { width: 500, height: 1000 }
+
+// A stand-in for pdf.js and the canvas: the real ones need a browser.
+function fakePdf(sheets, { failOpen, failPage, blobType = type => type } = {}) {
+  const log = { loads: 0, destroyed: 0, cleaned: 0, rendered: [], canvases: [], options: null }
+  const load = async () => {
+    log.loads++
+    return {
+      base: 'https://site.example/pdfjs/',
+      pdfjs: {
+        getDocument(options) {
+          log.options = options
+          const pdf = {
+            numPages: sheets.length,
+            getPage: async number => ({
+              getViewport: ({ scale, offsetX = 0 }) => ({
+                width: sheets[number - 1].width * scale,
+                height: sheets[number - 1].height * scale,
+                offsetX,
+              }),
+              render({ canvas, viewport }) {
+                log.rendered.push({ number, width: canvas.width, height: canvas.height, offsetX: viewport.offsetX })
+                const promise = number === failPage ? Promise.reject(new Error('bad stream')) : Promise.resolve()
+                return { promise, cancel() {} }
+              },
+              cleanup: () => log.cleaned++,
+            }),
+          }
+          const promise = failOpen
+            ? Promise.reject(Object.assign(new Error('open failed'), { name: failOpen }))
+            : Promise.resolve(pdf)
+          return { promise, destroy: async () => { log.destroyed++ } }
+        },
+      },
+    }
+  }
+  const createCanvas = () => {
+    const canvas = { width: 300, height: 150, toBlob: (done, type) => done(new Blob(['x'], { type: blobType(type) })) }
+    log.canvases.push(canvas)
+    return canvas
+  }
+  return { log, load, createCanvas }
+}
+
+const pdfFile = (name = 'menu.pdf', body = '%PDF-1.7\n') => new File([body], name, { type: 'application/pdf' })
+
+function convert(fake, extra = {}) {
+  return loadSource('convert').convertPdf({
+    file: pdfFile(),
+    maxBytes: 1024,
+    maxPages: 10,
+    signal: new AbortController().signal,
+    onProgress: () => {},
+    load: fake.load,
+    createCanvas: fake.createCanvas,
+    ...extra,
+  })
+}
+
+test('a file that is too big or not a PDF is refused before pdf.js loads', async () => {
+  const fake = fakePdf([tall])
+  await assert.rejects(convert(fake, { file: pdfFile('a.pdf', '%PDF-' + 'x'.repeat(1100 * 1024)), maxBytes: 1024 * 1024 }), /1\.1 MB.*limit is 1\.0 MB/)
+  await assert.rejects(convert(fake, { file: pdfFile('a.pdf', 'just text') }), /not a PDF/)
+  await assert.rejects(convert(fake, { file: pdfFile('a.pdf', '') }), /not a PDF/)
+  assert.equal(fake.log.loads, 0)
+})
+
+test('a PDF that needs a password, is damaged or is too long says so', async () => {
+  await assert.rejects(convert(fakePdf([tall], { failOpen: 'PasswordException' })), /needs a password/)
+  await assert.rejects(convert(fakePdf([tall], { failOpen: 'InvalidPDFException' })), /damaged/)
+  await assert.rejects(convert(fakePdf([tall], { failOpen: 'UnknownErrorException' })), /could not be read: open failed/)
+  const long = fakePdf([tall, tall, tall])
+  await assert.rejects(convert(long, { maxPages: 2 }), /3 pages.*limit is 2/)
+  assert.equal(long.log.rendered.length, 0)
+  assert.equal(long.log.destroyed, 1)
+})
+
+test('wide sheets are cut at the middle and every page is 1400px wide at its own shape', async () => {
+  const fake = fakePdf([wide, wide, { width: 700, height: 700 }])
+  const progress = []
+  const result = await convert(fake, { onProgress: (done, total) => progress.push(`${done}/${total}`) })
+  assert.equal(result.doublePages, true)
+  assert.deepEqual(result.pages.map(({ width, height }) => [width, height]), [
+    [1400, 1400], [1400, 1400], [1400, 1400], [1400, 1400], [1400, 1400],
+  ])
+  assert.deepEqual(fake.log.rendered.map(({ number, offsetX }) => [number, offsetX]), [
+    [1, -1400], [2, 0], [2, -1400], [3, 0], [1, 0],
+  ])
+  assert.deepEqual(progress, ['0/5', '1/5', '2/5', '3/5', '4/5', '5/5'])
+  assert.deepEqual(result.pages.map(page => page.file.name).slice(0, 2), ['menu-page-001.webp', 'menu-page-002.webp'])
+  assert.equal(fake.log.cleaned, 5)
+  assert.equal(fake.log.destroyed, 1)
+  assert.ok(fake.log.canvases.every(canvas => canvas.width === 0 && canvas.height === 0))
+})
+
+test('pages of different sizes keep their own width and height', async () => {
+  const fake = fakePdf([tall, { width: 800, height: 1000 }])
+  const result = await convert(fake)
+  assert.equal(result.doublePages, false)
+  assert.deepEqual(result.pages.map(({ width, height }) => [width, height]), [[1400, 2800], [1400, 1750]])
+})
+
+test('the admin can turn double pages off', async () => {
+  const fake = fakePdf([wide])
+  const result = await convert(fake, { doublePages: false })
+  assert.equal(result.doublePages, false)
+  assert.deepEqual(result.pages.map(({ width, height }) => [width, height]), [[1400, 700]])
+})
+
+test('a very tall page stays within the canvas limit of phones', async () => {
+  const result = await convert(fakePdf([{ width: 100, height: 4000 }]))
+  const [{ width, height }] = result.pages
+  assert.ok(width * height <= 16_100_000, `${width}x${height}`)
+})
+
+test('pdf.js reads its data files from the site and stops at broken content', async () => {
+  const fake = fakePdf([tall])
+  await convert(fake)
+  const { data, ...options } = fake.log.options
+  assert.deepEqual(options, {
+    cMapUrl: 'https://site.example/pdfjs/cmaps/',
+    standardFontDataUrl: 'https://site.example/pdfjs/standard_fonts/',
+    wasmUrl: 'https://site.example/pdfjs/wasm/',
+    iccUrl: 'https://site.example/pdfjs/iccs/',
+    stopAtErrors: true,
+  })
+  assert.equal(new TextDecoder().decode(data), '%PDF-1.7\n')
+})
+
+test('a browser that cannot make WebP gets JPEG with a matching name', async () => {
+  const safari = fakePdf([tall], { blobType: type => (type === 'image/webp' ? 'image/png' : type) })
+  const [page] = (await convert(safari)).pages
+  assert.equal(page.file.name, 'menu-page-001.jpg')
+  assert.equal(page.file.type, 'image/jpeg')
+
+  const neither = fakePdf([tall], { blobType: () => 'image/png' })
+  await assert.rejects(convert(neither), /Page 1 could not be rendered/)
+})
+
+test('a page that fails to render stops the conversion with its number', async () => {
+  const fake = fakePdf([tall, tall, tall], { failPage: 2 })
+  await assert.rejects(convert(fake), /Page 2 could not be rendered/)
+  assert.equal(fake.log.rendered.length, 2)
+  assert.equal(fake.log.destroyed, 1)
+})
+
+test('an abandoned conversion renders no more pages', async () => {
+  const controller = new AbortController()
+  const fake = fakePdf([tall, tall, tall])
+  await assert.rejects(convert(fake, { signal: controller.signal, onProgress: done => done && controller.abort() }))
+  assert.equal(fake.log.rendered.length, 1)
+  assert.ok(fake.log.destroyed >= 1)
+})
+
+const built = () => require('../packages/pdf/dist/index.js')
+const React = require('../packages/pdf/node_modules/react')
+const { renderToStaticMarkup } = require('../packages/pdf/node_modules/react-dom/server')
+const { EditableProvider } = require('../packages/core/dist/index.js')
+
+function render(element, isAdmin, value) {
+  const initialContent = value === undefined ? {} : { menu: { value, type: 'attribute', updatedAt: '' } }
+  return renderToStaticMarkup(React.createElement(EditableProvider, { isAdmin, initialContent }, element))
+}
+
+const button = () =>
+  React.createElement(built().EditablePdf, { contentKey: 'menu', pdfjsPath: '/pdfjs', uploadFile: async () => '/a' })
+
+test('EditablePdf renders nothing for a visitor', () => {
+  assert.equal(render(button(), false, saved(doc('a'), null, true)), '')
+})
+
+test('an admin gets Replace PDF, and Restore previous only when there is something to restore', () => {
+  for (const value of [undefined, 'broken', saved(doc('a'))]) {
+    const html = render(button(), true, value)
+    assert.match(html, /Replace PDF/)
+    assert.doesNotMatch(html, /Restore previous|<dialog/)
+  }
+  assert.match(render(button(), true, saved(doc('a'), null, true)), /Restore previous/)
+})
+
+test('usePdfDocument gives the published document, else the fallback', () => {
+  const Show = () => React.createElement('p', null, built().usePdfDocument('menu', doc('built-in')).name)
+  const shown = value => render(React.createElement(Show), false, value)
+  assert.equal(shown(saved(doc('a'))), '<p>a.pdf</p>')
+  for (const value of [undefined, 'broken', saved(null, doc('a'), true)]) {
+    assert.equal(shown(value), '<p>built-in.pdf</p>')
+  }
+})
+
+test('the built files keep the client directive and leave pdf.js to the site', () => {
+  for (const file of ['index.js', 'index.mjs']) {
+    const code = fs.readFileSync(path.join(root, 'packages/pdf/dist', file), 'utf8')
+    assert.match(code, /^(["']use strict["'];\s*)?["']use client["'];/)
+    assert.match(code, /import\(\s*(\/\*.*?\*\/\s*)*\/\* webpackIgnore: true \*\//)
+    assert.match(code, /\/\* @vite-ignore \*\//)
+    assert.doesNotMatch(code, /pdfjs-dist/)
+  }
+  assert.doesNotMatch(fs.readFileSync(path.join(root, 'packages/pdf/dist/index.d.ts'), 'utf8'), /pdfjs-dist/)
+  const { dependencies } = require('../packages/pdf/package.json')
+  assert.equal(dependencies, undefined)
+})
+
 test('a failed save puts the live value back, even when the context changed first', async () => {
   const { saveState } = loadSource('publish')
   const { publishState, parseState, EMPTY_STATE } = loadSource('rules')
