@@ -98,6 +98,8 @@ export async function convertPdf({
     const pdf = await guard(task.promise.catch(cause => {
       throw openError(cause)
     }))
+    // A damaged page tree can report no pages, which would save as a document nothing can read.
+    if (!(pdf.numPages >= 1)) throw new Error('This PDF has no pages.')
     if (pdf.numPages > maxPages) {
       throw new Error(`This PDF has ${pdf.numPages} pages. The limit is ${maxPages}.`)
     }

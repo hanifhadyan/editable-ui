@@ -308,6 +308,12 @@ test('a PDF that needs a password, is damaged or is too long says so', async () 
   assert.equal(long.log.destroyed, 1)
 })
 
+test('a PDF with no pages is refused', async () => {
+  const fake = fakePdf([])
+  await assert.rejects(convert(fake), /This PDF has no pages/)
+  assert.equal(fake.log.terminated, 1)
+})
+
 test('wide sheets are cut at the middle and every page is 1400px wide at its own shape', async () => {
   const fake = fakePdf([wide, wide, { width: 700, height: 700 }])
   const progress = []
@@ -520,7 +526,7 @@ test('a save that never answers is given up on, without a roll-back', async () =
 })
 
 // The dialog in a DOM, with a stand-in for the conversion and for the provider.
-async function mount(t, { core = 'current', value = saved(doc('old')), save = () => {}, uploadFile } = {}) {
+async function mount(t, { core = 'current', value = saved(doc('old')), save = () => {}, uploadFile, sheets = 1 } = {}) {
   const { JSDOM } = fromPackage('jsdom')
   const dom = new JSDOM('<div id="root"></div>', { url: 'https://site.example/' })
   const { window } = dom
@@ -557,7 +563,11 @@ async function mount(t, { core = 'current', value = saved(doc('old')), save = ()
       loadPdfjs: async () => {},
       convertPdf: async ({ doublePages }) => ({
         doublePages: doublePages ?? false,
-        pages: [{ file: new File(['x'], 'page-001.webp', { type: 'image/webp' }), width: 10, height: 20 }],
+        pages: Array.from({ length: sheets }, () => ({
+          file: new File(['x'], 'page-001.webp', { type: 'image/webp' }),
+          width: 10,
+          height: 20,
+        })),
       }),
     }],
   ])
@@ -648,6 +658,14 @@ test('publishing over a loaded document asks nothing', async t => {
   await page.pick()
   await page.press('Publish')
   assert.deepEqual([page.confirms, shown(page.held()).previous.name], [[], 'old.pdf'])
+})
+
+test('an empty preview cannot be published', async t => {
+  const page = await mount(t, { sheets: 0 })
+  await page.press('Replace PDF')
+  await page.pick()
+  await page.press('Publish')
+  assert.deepEqual([page.uploads, page.writes], [[], []])
 })
 
 test('a save that never answers can be closed, without claiming it was cancelled', async t => {

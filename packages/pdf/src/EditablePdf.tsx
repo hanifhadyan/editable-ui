@@ -256,7 +256,7 @@ function ReplaceDialog({
   }
 
   const publishNow = async () => {
-    if (phaseRef.current !== 'ready' || !file || !pages || doublePages === undefined) return
+    if (phaseRef.current !== 'ready' || !file || !pages?.length || doublePages === undefined) return
     if (!mayPublish()) return
     const { signal } = (job.current = new AbortController())
     setError('')
