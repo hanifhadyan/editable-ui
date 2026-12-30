@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { useEditableContext } from '@editable-ui/core'
 import { convertPdf, loadPdfjs, type PageImage } from './convert'
-import { saveState, uploadAll, type UploadFile } from './publish'
+import { SaveError, saveState, uploadAll, type UploadFile } from './publish'
 import { EMPTY_STATE, parseState, publishState, restoreState, type PdfDocument, type PdfState } from './rules'
 
 export interface EditablePdfProps {
@@ -31,15 +31,44 @@ export function EditablePdf({
   // Uploads take minutes: a save must build on the content of that moment, not of the click.
   const latest = useRef({ content, setContent })
   latest.current = { content, setContent }
+  // core 0.0.x keeps showing a value whose save failed. The next save builds on the one before it.
+  const unsaved = useRef<{ value: string; base: string | undefined }>()
+  const awaitingRender = useRef<(() => void)[]>([])
+  const [, setRenders] = useState(0)
+  useEffect(() => {
+    awaitingRender.current.splice(0).forEach(done => done())
+  })
 
   if (!isAdmin) return null
 
-  const save = (change: (state: PdfState) => PdfState) => {
-    const raw = latest.current.content[contentKey]?.value
-    return saveState(
-      value => latest.current.setContent(contentKey, value, 'attribute'),
+  const held = () => latest.current.content[contentKey]?.value
+  const stored = () => {
+    const raw = held()
+    return unsaved.current && raw === unsaved.current.value ? unsaved.current.base : raw
+  }
+
+  const save = async (change: (state: PdfState) => PdfState) => {
+    const raw = stored()
+    const state = parseState(raw) ?? EMPTY_STATE
+    const next = change(state)
+    if (next === state) throw new Error('there is nothing to go back to. Reload the page')
+    const value = JSON.stringify(next)
+    unsaved.current = { value, base: raw }
+    await saveState(
+      written =>
+        latest.current.setContent(contentKey, written, 'attribute').then(() => {
+          // Runs for an answer that comes after the wait was given up, too.
+          if (unsaved.current?.value === written) unsaved.current = undefined
+        }),
+      async () => {
+        await new Promise<void>(resolve => {
+          awaitingRender.current.push(resolve)
+          setRenders(count => count + 1)
+        })
+        return held()
+      },
       raw,
-      change(parseState(raw) ?? EMPTY_STATE)
+      value
     )
   }
 
@@ -55,7 +84,7 @@ export function EditablePdf({
       setStatus('Previous document restored.')
     } catch (cause) {
       setStatus('')
-      setError(`Could not restore: ${messageOf(cause)}`)
+      setError(failureText('Restore', cause))
     } finally {
       restoreRunning.current = false
       setRestoring(false)
@@ -77,7 +106,7 @@ export function EditablePdf({
       >
         Replace PDF
       </button>
-      {parseState(content[contentKey]?.value)?.hasPrevious && (
+      {parseState(stored())?.hasPrevious && (
         // aria-disabled, unlike disabled, leaves the focus where it is.
         <button type="button" style={quietStyle} aria-disabled={restoring} onClick={restore}>
           Restore previous
@@ -229,7 +258,7 @@ function ReplaceDialog({ uploadFile, pdfjsPath, maxBytes, maxPages, publish, onC
       closeRef.current?.focus()
     } catch (cause) {
       if (signal.aborted) return
-      setError(`Publish failed: ${messageOf(cause)}. The published document has not changed. Press Publish to try again.`)
+      setError(`${failureText('Publish', cause)} Press Publish to try again.`)
       setPhase('ready')
     }
   }
@@ -337,6 +366,12 @@ function ReplaceDialog({ uploadFile, pdfjsPath, maxBytes, maxPages, publish, onC
 }
 
 const messageOf = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
+
+/** Only a failure before the save, or a completed roll-back, is known to have left visitors alone. */
+const failureText = (action: 'Publish' | 'Restore', cause: unknown) =>
+  cause instanceof SaveError && !cause.putBack
+    ? `${action} could not be confirmed: ${cause.message}. Reload the page to see what visitors get.`
+    : `${action} failed: ${messageOf(cause)}. The published document has not changed.`
 
 const buttonStyle: React.CSSProperties = {
   padding: '8px 12px',

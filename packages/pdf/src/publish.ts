@@ -1,4 +1,4 @@
-import { EMPTY_STATE, isSafeUrl, type PdfState } from './rules'
+import { isSafeUrl } from './rules'
 
 export type UploadFile = (file: File, options: { signal: AbortSignal }) => Promise<string>
 
@@ -42,18 +42,52 @@ export async function uploadAll(
   return files.map(file => done.get(file)!)
 }
 
-/** Saves `next` over `raw`, the value that is live now. */
+const SAVE_TIMEOUT = 30_000
+
+/** A save that did not go through. Unless `putBack`, the stored value may be the new one or the old one. */
+export class SaveError extends Error {
+  constructor(message: string, readonly putBack: boolean) {
+    super(message)
+  }
+}
+
+/**
+ * Saves `value` over `raw`. `read` gives what the context holds once React has caught up.
+ * A save with no answer is given up on, not cancelled.
+ */
 export async function saveState(
   write: (value: string) => Promise<void>,
+  read: () => Promise<string | undefined>,
   raw: string | undefined,
-  next: PdfState
+  value: string,
+  timeout = SAVE_TIMEOUT
 ): Promise<void> {
+  const noAnswer = new Error('the site did not answer in time')
+  const bounded = (work: Promise<void>) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(noAnswer), timeout)
+    })
+    return Promise.race([work, late]).finally(() => clearTimeout(timer))
+  }
+
   try {
-    await write(JSON.stringify(next))
+    await bounded(write(value))
   } catch (cause) {
-    // core 0.0.x updates its state before it saves, so a failed save must be put back.
-    // The save error is the one to report, whether or not this second write works.
-    await write(raw ?? JSON.stringify(EMPTY_STATE)).catch(() => {})
-    throw cause
+    let putBack = false
+    // core 0.0.x shows the new value before it saves, and only then is there something to undo: after
+    // current core's failure, writing the old value could undo another admin's publish. An unanswered
+    // save is left alone, as it could still land after the roll-back.
+    // shortcut: the 0.0.x roll-back writes this tab's copy, so it can undo a newer publish; needs a
+    // conditional write in core.
+    if (cause !== noAnswer && raw !== undefined && raw !== value && (await read()) === value) {
+      try {
+        await bounded(write(raw))
+        putBack = true
+      } catch (rollback) {
+        console.error('[editable-ui] Could not put the previous document back', rollback)
+      }
+    }
+    throw new SaveError(cause instanceof Error ? cause.message : String(cause), putBack)
   }
 }

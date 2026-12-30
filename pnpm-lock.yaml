@@ -220,6 +220,9 @@ importers:
       '@editable-ui/core':
         specifier: workspace:*
         version: link:../core
+      jsdom:
+        specifier: 26.1.0
+        version: 26.1.0
       pdfjs-dist:
         specifier: 6.5.438
         version: 6.5.438

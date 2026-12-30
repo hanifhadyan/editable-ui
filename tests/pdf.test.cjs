@@ -6,17 +6,27 @@ const ts = require('typescript')
 
 const root = path.join(__dirname, '..')
 
+const fromPackage = id => require(path.join(root, 'packages/pdf/node_modules', id))
+
 // Internal modules are not exported, so they are loaded from source.
 function loadSource(name, cache = new Map()) {
   if (cache.has(name)) return cache.get(name)
-  const source = fs.readFileSync(path.join(root, 'packages/pdf/src', `${name}.ts`), 'utf8')
-  const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  const file = ['ts', 'tsx']
+    .map(extension => path.join(root, 'packages/pdf/src', `${name}.${extension}`))
+    .find(candidate => fs.existsSync(candidate))
+  const { outputText } = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+    // Without it a .ts file is read as .tsx, where a generic arrow is a syntax error.
+    fileName: file,
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.ReactJSX },
   })
   const module = { exports: {} }
   cache.set(name, module.exports)
   new Function('require', 'module', 'exports', outputText)(
-    id => (id.startsWith('./') ? loadSource(id.slice(2), cache) : require(id)),
+    id => {
+      if (id.startsWith('./')) return loadSource(id.slice(2), cache)
+      if (cache.has(id)) return cache.get(id)
+      return id.startsWith('react') ? fromPackage(id) : require(id)
+    },
     module,
     module.exports
   )
@@ -420,31 +430,196 @@ test('the README names the pdf.js version under test and only files it has', () 
   for (const file of copied) assert.ok(fs.existsSync(path.join(installed, file)), file)
 })
 
-test('a failed save puts the live value back, even when the context changed first', async () => {
-  const { saveState } = loadSource('publish')
-  const { publishState, parseState, EMPTY_STATE } = loadSource('rules')
-  for (const before of [saved(doc('a')), undefined]) {
-    let held = before
-    let calls = 0
-    // Like core 0.0.11: the state changes before the save, and stays changed when it fails.
-    const write = async value => {
-      held = value
-      if (++calls === 1) throw new Error('save failed')
-    }
-    await assert.rejects(saveState(write, before, publishState(EMPTY_STATE, doc('b'))), /save failed/)
-    assert.deepEqual(parseState(held) ?? EMPTY_STATE, parseState(before) ?? EMPTY_STATE)
+// The two ways core changes its context: 0.0.x before the save, current core only after it succeeded.
+function fakeCore(kind, before, save) {
+  const core = { held: before, writes: [] }
+  core.write = async value => {
+    core.writes.push(value)
+    if (kind === '0.0.x') core.held = value
+    await save(core.writes.length)
+    core.held = value
   }
+  core.read = async () => core.held
+  return core
+}
+
+const failFirst = call => {
+  if (call === 1) throw new Error('save failed')
+}
+const next = saved(doc('b'), doc('a'), true)
+const failedSave = async (core, raw) => {
+  const { saveState } = loadSource('publish')
+  return saveState(core.write, core.read, raw, next).then(() => assert.fail('the save went through'), error => error)
+}
+
+test('a failed save puts the stored value back when core 0.0.x already shows the new one', async () => {
+  const core = fakeCore('0.0.x', saved(doc('a')), failFirst)
+  const error = await failedSave(core, saved(doc('a')))
+  assert.deepEqual([error.message, error.putBack], ['save failed', true])
+  assert.deepEqual(core.writes, [next, saved(doc('a'))])
 })
 
-test('a save writes one value, and a failing roll-back still reports the save error', async () => {
+test('current core changed nothing, so a failed save writes nothing that could undo another publish', async () => {
+  const core = fakeCore('current', saved(doc('a')), failFirst)
+  const error = await failedSave(core, saved(doc('a')))
+  assert.equal(error.putBack, false)
+  assert.deepEqual(core.writes, [next])
+})
+
+test('a value this tab never loaded is not replaced by an empty one', async () => {
+  const core = fakeCore('0.0.x', undefined, failFirst)
+  const error = await failedSave(core, undefined)
+  assert.equal(error.putBack, false)
+  assert.deepEqual(core.writes, [next])
+})
+
+test('a roll-back that fails too reports the save error and leaves the outcome unknown', async t => {
+  const logged = t.mock.method(console, 'error', () => {})
+  const core = fakeCore('0.0.x', saved(doc('a')), call => {
+    throw new Error(call === 1 ? 'first' : 'second')
+  })
+  const error = await failedSave(core, saved(doc('a')))
+  assert.deepEqual([error.message, error.putBack], ['first', false])
+  assert.equal(logged.mock.calls[0].arguments[1].message, 'second')
+})
+
+test('a save that never answers is given up on, without a roll-back', async () => {
   const { saveState } = loadSource('publish')
-  const { EMPTY_STATE, publishState } = loadSource('rules')
-  const writes = []
-  await saveState(async value => writes.push(value), undefined, publishState(EMPTY_STATE, doc('a')))
-  assert.equal(writes.length, 1)
-  let calls = 0
-  await assert.rejects(
-    saveState(async () => { throw new Error(++calls === 1 ? 'first' : 'second') }, undefined, EMPTY_STATE),
-    /first/
-  )
+  const core = fakeCore('0.0.x', saved(doc('a')), () => new Promise(() => {}))
+  await assert.rejects(saveState(core.write, core.read, saved(doc('a')), next, 5), /did not answer/)
+  assert.deepEqual(core.writes, [next])
+})
+
+// The dialog in a DOM, with a stand-in for the conversion and for the provider.
+async function mount(t, { core = 'current', value = saved(doc('old')), save = () => {}, uploadFile } = {}) {
+  const { JSDOM } = fromPackage('jsdom')
+  const dom = new JSDOM('<div id="root"></div>', { url: 'https://site.example/' })
+  const { window } = dom
+  // jsdom has no modal dialogs.
+  window.HTMLDialogElement.prototype.showModal = function () { this.open = true }
+  window.HTMLDialogElement.prototype.close = function () { this.open = false }
+  const globals = { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true }
+  const replaced = Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)])
+  Object.assign(globalThis, globals)
+
+  const React = fromPackage('react')
+  const { createRoot } = fromPackage('react-dom/client')
+  const Context = React.createContext(null)
+  const page = { writes: [], uploads: [], revoked: [], confirms: [], answer: true }
+  window.confirm = message => (page.confirms.push(message), page.answer)
+  t.mock.method(URL, 'revokeObjectURL', url => page.revoked.push(url))
+
+  function Provider({ children }) {
+    const [content, setState] = React.useState(value === null ? {} : { menu: { value } })
+    page.held = () => content.menu?.value
+    const setContent = async (key, written) => {
+      page.writes.push(written)
+      const show = () => setState(old => ({ ...old, [key]: { value: written } }))
+      if (core === '0.0.x') show()
+      await save(page.writes.length)
+      if (core === 'current') show()
+    }
+    return React.createElement(Context.Provider, { value: { isAdmin: true, content, setContent } }, children)
+  }
+
+  const cache = new Map([
+    ['@editable-ui/core', { useEditableContext: () => React.useContext(Context) }],
+    ['convert', {
+      loadPdfjs: async () => {},
+      convertPdf: async ({ doublePages }) => ({
+        doublePages: doublePages ?? false,
+        pages: [{ file: new File(['x'], 'page-001.webp', { type: 'image/webp' }), width: 10, height: 20 }],
+      }),
+    }],
+  ])
+  const { EditablePdf } = loadSource('EditablePdf', cache)
+  const send = uploadFile ?? (async file => (page.uploads.push(file.name), `/u/${file.name}`))
+  const reactRoot = createRoot(window.document.getElementById('root'))
+  page.render = contentKey => React.act(async () => {
+    reactRoot.render(React.createElement(Provider, null,
+      React.createElement(EditablePdf, { contentKey, pdfjsPath: '/pdfjs', uploadFile: send })))
+  })
+
+  const settle = () => React.act(async () => {
+    for (let turn = 0; turn < 5; turn++) await new Promise(resolve => setImmediate(resolve))
+  })
+  page.settle = settle
+  page.find = text => [...window.document.querySelectorAll('button')].find(button => button.textContent === text)
+  page.text = () => window.document.body.textContent
+  page.press = async text => {
+    await React.act(async () => page.find(text).click())
+    await settle()
+  }
+  page.pick = async (name = 'new.pdf') => {
+    const input = window.document.querySelector('input[type="file"]')
+    Object.defineProperty(input, 'files', { configurable: true, value: [new File(['%PDF-'], name, { type: 'application/pdf' })] })
+    await React.act(async () => input.dispatchEvent(new window.Event('change', { bubbles: true })))
+    await settle()
+  }
+
+  t.after(async () => {
+    await React.act(async () => reactRoot.unmount())
+    window.close()
+    for (const [key, descriptor] of replaced) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else delete globalThis[key]
+    }
+  })
+  await page.render('menu')
+  return page
+}
+
+const shown = value => loadSource('rules').parseState(value)
+
+for (const core of ['current', '0.0.x']) {
+  test(`with ${core} core, a retry after a failed save keeps the live document as previous`, async t => {
+    const page = await mount(t, { core, save: failFirst })
+    await page.press('Replace PDF')
+    await page.pick()
+    await page.press('Publish')
+    assert.match(page.text(), core === 'current'
+      ? /could not be confirmed: save failed\. Reload the page/
+      : /save failed\. The published document has not changed/)
+    assert.equal(shown(page.held()).current.name, 'old.pdf')
+    await page.press('Publish')
+    assert.match(page.text(), /Visitors now see the new document/)
+    assert.deepEqual([shown(page.held()).current.name, shown(page.held()).previous.name], ['new.pdf', 'old.pdf'])
+    // The files that went up the first time were not sent again.
+    assert.deepEqual(page.uploads, ['new.pdf', 'page-001.webp'])
+  })
+}
+
+test('after a failed first save on 0.0.x the built-in document is still the previous one', async t => {
+  const page = await mount(t, { core: '0.0.x', value: null, save: failFirst })
+  await page.press('Replace PDF')
+  await page.pick()
+  await page.press('Publish')
+  assert.equal(page.writes.length, 1)
+  assert.equal(page.find('Restore previous'), undefined)
+  await page.press('Publish')
+  assert.deepEqual([shown(page.held()).previous, shown(page.held()).hasPrevious], [null, true])
+})
+
+test('a save that never answers can be closed, without claiming it was cancelled', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const page = await mount(t, { save: () => new Promise(() => {}) })
+  await page.press('Replace PDF')
+  await page.pick()
+  await page.press('Publish')
+  assert.match(page.text(), /Saving…/)
+  await fromPackage('react').act(async () => t.mock.timers.tick(30_000))
+  await page.settle()
+  assert.match(page.text(), /could not be confirmed: the site did not answer in time/)
+  assert.doesNotMatch(page.text(), /has not changed/)
+  await page.press('Cancel')
+  assert.doesNotMatch(page.text(), /Saving|page-001/)
+  assert.equal(page.find('Cancel'), undefined)
+})
+
+test('a restore whose save fails says the outcome is unknown', async t => {
+  const page = await mount(t, { value: saved(doc('old'), doc('older'), true), save: failFirst })
+  await page.press('Restore previous')
+  assert.match(page.text(), /Restore could not be confirmed: save failed/)
+  await page.press('Restore previous')
+  assert.equal(shown(page.held()).current.name, 'older.pdf')
 })
