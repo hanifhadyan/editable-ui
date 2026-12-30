@@ -1190,6 +1190,13 @@ test('a button keeps its borderless look only while it has no class', () => {
   assert.match(restore, /border:none/)
 })
 
+// Its own width is near 300px, which a padded dialog on a phone does not have.
+test('the file input never gets wider than the dialog', async t => {
+  const page = await mount(t, { classNames: everyPart('mine') })
+  await page.press('Replace PDF')
+  assert.equal(document.querySelector('input[type="file"]').style.maxWidth, '100%')
+})
+
 test('a visitor gets nothing, whatever classNames holds', () => {
   const element = React.cloneElement(button(), { classNames: everyPart('mine') })
   assert.equal(render(element, false, saved(doc('a'), null, true)), '')
