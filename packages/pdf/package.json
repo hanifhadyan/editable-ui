@@ -1,0 +1,52 @@
+{
+  "name": "@editable-ui/pdf",
+  "version": "0.0.0",
+  "license": "MIT",
+  "files": ["dist"],
+  "description": "Replace a PDF and its page images from the site, for editable-ui",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hanifhadyan/editable-ui.git"
+  },
+  "homepage": "https://github.com/hanifhadyan/editable-ui#readme",
+  "bugs": {
+    "url": "https://github.com/hanifhadyan/editable-ui/issues"
+  },
+  "main": "./dist/index.js",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf dist"
+  },
+  "peerDependencies": {
+    "@editable-ui/core": ">=0.0.11",
+    "react": ">=17.0.0",
+    "react-dom": ">=17.0.0"
+  },
+  "devDependencies": {
+    "@editable-ui/core": "workspace:*",
+    "pdfjs-dist": "6.5.438",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tsup": "^8.0.0",
+    "typescript": "^5.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
