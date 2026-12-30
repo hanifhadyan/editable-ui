@@ -87,12 +87,13 @@ export default function Menu() {
 
 The document is saved as one content entry of type `attribute`, through the provider's `setContent`. On `@editable-ui/core` 0.0.x the provider saves through its `adapter` prop, so it must have one. It also loads the content through it, for visitors too.
 
-Current core loads content in the browser for admins only. Visitors get what you pass as `initialContent`; without it they always see `builtIn`. Read it on the server with your content adapter's `getAll()`, for admins as well:
+Current core loads content in the browser for admins only. Visitors get what you pass as `initialContent`; without it they always see `builtIn`. Read it on the server with your content adapter, for admins as well. Load only the keys the page shows: everything in the props is visible to every visitor.
 
 ```tsx
 // pages/menu.tsx
 export async function getServerSideProps() {
-  return { props: { content: await contentAdapter.getAll() } } // your adapter
+  const entry = await contentAdapter.get('menu.document') // your adapter
+  return { props: { content: entry ? { 'menu.document': entry } : {} } }
 }
 
 // pages/_app.tsx
