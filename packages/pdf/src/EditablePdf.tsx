@@ -531,6 +531,8 @@ const dialogLayout: React.CSSProperties = {
   margin: 'auto',
   width: 'min(900px, calc(100% - 16px))',
   maxHeight: 'calc(100% - 16px)',
+  // The browser's own, restated: a class such as `overflow-hidden` would cut off the buttons.
+  overflow: 'auto',
   textAlign: 'left',
 }
 

@@ -1096,7 +1096,7 @@ const styles = css => {
 const flexRow = 'display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px'
 const blackButton = 'cursor: pointer; padding: 8px 12px; background: #000; color: #fff; border: none; border-radius: 6px; font-size: 14px; font-family: inherit'
 const greyButton = blackButton.replace('#000', '#eee').replace('#fff', '#333')
-const frame = 'box-sizing: border-box; margin: auto; width: min(900px, calc(100% - 16px)); max-height: calc(100% - 16px); text-align: left'
+const frame = 'box-sizing: border-box; margin: auto; width: min(900px, calc(100% - 16px)); max-height: calc(100% - 16px); overflow: auto; text-align: left'
 const surface = 'padding: 16px; border: 1px solid #ddd; border-radius: 8px; box-shadow: 0 4px 20px rgba(0,0,0,0.15); background: #fff; color: #000; font-size: 14px'
 const message = 'margin: 8px 0; overflow-wrap: anywhere'
 const inDialog = `${message}; color: #b00020`
