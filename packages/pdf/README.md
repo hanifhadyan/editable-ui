@@ -1,0 +1,169 @@
+# @editable-ui/pdf
+
+Lets a logged-in admin replace a PDF and its page images on a live site. The admin's browser turns the PDF into one image per page, shows a preview, and saves everything with one Publish. Visitors see the old document until then, and the admin can go back to it.
+
+Works with `@editable-ui/core` 0.0.11 and later. There is no viewer: your site draws the pages.
+
+```sh
+npm install @editable-ui/pdf
+```
+
+## Setup
+
+### 1. Serve the pdf.js files
+
+pdf.js is not part of this package or your bundle. Your site serves it, and it is loaded only after an admin picks a file. Tested with `pdfjs-dist` 6.5.438.
+
+These commands copy the files into `public/pdfjs` without installing `pdfjs-dist` (which asks for a newer Node.js than old sites run):
+
+```sh
+npm pack pdfjs-dist@6.5.438
+tar -xzf pdfjs-dist-6.5.438.tgz
+mkdir -p public/pdfjs
+cp package/legacy/build/pdf.min.mjs package/legacy/build/pdf.worker.min.mjs public/pdfjs/
+cp -r package/cmaps package/standard_fonts package/wasm package/iccs public/pdfjs/
+rm -rf package pdfjs-dist-6.5.438.tgz
+```
+
+| Copy | Needed for |
+|------|------------|
+| `legacy/build/pdf.min.mjs` | pdf.js |
+| `legacy/build/pdf.worker.min.mjs` | its worker |
+| `cmaps/` | text in fonts that are not embedded, such as Chinese |
+| `standard_fonts/` | the standard PDF fonts, when not embedded |
+| `wasm/` | JPEG 2000 and JBIG2 images, colour conversion |
+| `iccs/` | CMYK colour |
+
+Without `cmaps/` and `standard_fonts/`, text can be missing from the page images. The server must send `.mjs` files as JavaScript, and `pdfjsPath` must be on the same origin as the page: the worker is started from it directly.
+
+### 2. Add the button and show the pages
+
+`EditablePdf` and `usePdfDocument` go inside your `EditableProvider`. A visitor gets nothing from `EditablePdf`.
+
+```tsx
+import { EditablePdf, usePdfDocument, type PdfDocument } from '@editable-ui/pdf'
+
+// What the page shows until an admin publishes something else.
+const builtIn: PdfDocument = {
+  pdf: '/menu.pdf',
+  name: 'menu.pdf',
+  doublePages: false,
+  pages: [{ src: '/menu/page-1.jpg', width: 1400, height: 1980 }],
+}
+
+async function uploadFile(file: File, { signal }: { signal: AbortSignal }) {
+  const response = await fetch('/api/pdf-upload', {
+    method: 'POST',
+    headers: { 'Content-Type': file.type },
+    body: file,
+    signal,
+  })
+  if (!response.ok) throw new Error(`the server answered ${response.status}`)
+  return (await response.json()).url as string
+}
+
+export default function Menu() {
+  const menu = usePdfDocument('menu.document', builtIn)
+
+  return (
+    <main>
+      <EditablePdf contentKey="menu.document" uploadFile={uploadFile} pdfjsPath="/pdfjs" />
+      <a href={menu.pdf}>Download {menu.name}</a>
+      {menu.pages.map((page, index) => (
+        <img key={page.src} src={page.src} width={page.width} height={page.height} alt={`Page ${index + 1}`} style={{ maxWidth: '100%', height: 'auto' }} />
+      ))}
+    </main>
+  )
+}
+```
+
+`uploadFile` must resolve with a root-relative (`/...`) or `https:` address and should stop when `signal` aborts.
+
+The document is saved as one content entry of type `attribute`, through the provider's `setContent`. On `@editable-ui/core` 0.0.x the provider saves through its `adapter` prop, so it must have one.
+
+### 3. Add an upload route
+
+The built-in upload handler takes only images, so the site needs its own route for the PDF and page images. This one is for the Pages Router and takes the file as the request body. **Replace `isAdmin` with your own session check**: as written it refuses everyone.
+
+```ts
+// pages/api/pdf-upload.ts
+import { randomUUID } from 'crypto'
+import { mkdir, writeFile } from 'fs/promises'
+import path from 'path'
+import type { NextApiRequest, NextApiResponse } from 'next'
+
+export const config = { api: { bodyParser: false } }
+
+const MAX_BYTES = 25 * 1024 * 1024 // not below the component's maxBytes
+const UPLOAD_DIR = process.env.UPLOAD_DIR ?? './uploads'
+
+// Each accepted type, with a check of what the file really holds.
+const KINDS: Record<string, { extension: string; matches: (file: Buffer) => boolean }> = {
+  'application/pdf': { extension: 'pdf', matches: file => file.subarray(0, 1024).includes('%PDF-') },
+  'image/webp': {
+    extension: 'webp',
+    matches: file => file.toString('latin1', 0, 4) === 'RIFF' && file.toString('latin1', 8, 12) === 'WEBP',
+  },
+  'image/jpeg': { extension: 'jpg', matches: file => file[0] === 0xff && file[1] === 0xd8 && file[2] === 0xff },
+}
+
+async function isAdmin(_req: NextApiRequest): Promise<boolean> {
+  return false
+}
+
+export default async function handler(req: NextApiRequest, res: NextApiResponse) {
+  if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' })
+  if (!(await isAdmin(req))) return res.status(403).json({ error: 'Not allowed' })
+  // Another site cannot send these types without a CORS preflight, which this route does not answer.
+  const kind = KINDS[req.headers['content-type'] ?? '']
+  if (!kind) return res.status(415).json({ error: 'Only PDF, WebP and JPEG files' })
+
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of req) {
+    size += chunk.length
+    // An oversized body is still read to its end, so the browser receives the answer.
+    if (size <= MAX_BYTES) chunks.push(chunk)
+  }
+  if (size > MAX_BYTES) return res.status(413).json({ error: 'File is too large' })
+  const file = Buffer.concat(chunks)
+  if (!kind.matches(file)) return res.status(415).json({ error: 'The file does not match its type' })
+
+  await mkdir(UPLOAD_DIR, { recursive: true })
+  const name = `${randomUUID()}.${kind.extension}`
+  await writeFile(path.join(UPLOAD_DIR, name), file, { flag: 'wx' })
+  res.status(200).json({ url: `/uploads/${name}` })
+}
+```
+
+Serve `UPLOAD_DIR` at `/uploads` with your web server or a route, or store the files in object storage and return their `https:` address. `next start` does not serve files added to `public/` after the build.
+
+## Reference
+
+`EditablePdf`
+
+| Prop | Default | |
+|------|---------|--|
+| `contentKey` | required | content key of the document |
+| `uploadFile` | required | `(file, { signal }) => Promise<string>` |
+| `pdfjsPath` | required | folder the pdf.js files are served from |
+| `maxBytes` | 25 MB | largest PDF accepted |
+| `maxPages` | 150 | most pages accepted in the PDF |
+
+`usePdfDocument(contentKey, fallback)` returns the published document, or `fallback` when nothing is published or the saved value is not valid.
+
+`parsePdfDocument(savedValue)` returns the published document or `null`, for example in `getStaticProps`. The package is a client module, so an App Router server component cannot call it.
+
+`PdfDocument` is `{ pdf, name, doublePages, pages: PdfPage[] }` and `PdfPage` is `{ src, width, height }`.
+
+## Limits
+
+- A page that pdf.js reports it cannot draw stops the conversion. Some damage is not reported, such as a compressed stream that cannot be read, so look through the preview before publishing.
+- Page images are about 1400px wide, WebP, or JPEG where the browser cannot make WebP. Very tall pages are made smaller to fit the browser's canvas limit.
+- "Double pages" cuts every sheet wider than it is tall at its exact middle. A wide first sheet is read as the cover: right half first, left half last.
+- `maxPages` counts the pages of the PDF, so double pages can give up to twice as many images.
+- "Restore previous" goes one step back.
+- Files are sent three at a time. Files from a failed or cancelled publish, and versions older than the previous one, stay on the server.
+- If two admins publish at the same time, the last save wins.
+- Addresses that are not root-relative or `https:` are refused, including `http:`.
+- A host's request size limit applies to the upload route (Vercel functions accept about 4.5 MB).

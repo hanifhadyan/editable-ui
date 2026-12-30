@@ -410,6 +410,16 @@ test('the built files keep the client directive and leave pdf.js to the site', (
   assert.equal(dependencies, undefined)
 })
 
+test('the README names the pdf.js version under test and only files it has', () => {
+  const readme = fs.readFileSync(path.join(root, 'packages/pdf/README.md'), 'utf8')
+  const installed = path.join(root, 'packages/pdf/node_modules/pdfjs-dist')
+  const { version } = require(path.join(installed, 'package.json'))
+  assert.ok(readme.includes(`npm pack pdfjs-dist@${version}`))
+  const copied = [...readme.matchAll(/package\/([\w/.]+)/g)].map(match => match[1])
+  assert.ok(copied.length >= 6)
+  for (const file of copied) assert.ok(fs.existsSync(path.join(installed, file)), file)
+})
+
 test('a failed save puts the live value back, even when the context changed first', async () => {
   const { saveState } = loadSource('publish')
   const { publishState, parseState, EMPTY_STATE } = loadSource('rules')

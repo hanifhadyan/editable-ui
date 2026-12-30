@@ -14,7 +14,7 @@ Keep **Allow GitHub Actions to create and approve pull requests** disabled so wo
 
 ## Bootstrap the first publish of a package
 
-All ten package names currently in this workspace already exist on npm, so they do not need this bootstrap. npm only lets you configure a trusted publisher after a package name exists in the registry. For a future new package name, use a clean checkout of the generated `changeset-release/master` branch and publish its initial version once after the CI checks pass:
+Every package name in this workspace except `@editable-ui/pdf` already exists on npm, so only that one needs this bootstrap before its first release. npm only lets you configure a trusted publisher after a package name exists in the registry. For a future new package name, use a clean checkout of the generated `changeset-release/master` branch and publish its initial version once after the CI checks pass:
 
 ```sh
 git fetch origin
