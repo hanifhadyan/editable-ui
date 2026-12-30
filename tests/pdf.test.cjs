@@ -709,8 +709,9 @@ async function mount(t, { core = 'current', value = saved(doc('old')), save = ()
   const send = uploadFile ?? (async file => (page.uploads.push(file.name), `/u/${file.name}`))
   const reactRoot = createRoot(window.document.getElementById('root'))
   page.render = contentKey => React.act(async () => {
+    // No key: the provider stays and the page under it has no EditablePdf, as after an in-app link.
     reactRoot.render(React.createElement(Provider, null,
-      React.createElement(EditablePdf, { contentKey, pdfjsPath: '/pdfjs', uploadFile: send })))
+      contentKey && React.createElement(EditablePdf, { contentKey, pdfjsPath: '/pdfjs', uploadFile: send })))
   })
 
   const settle = () => React.act(async () => {
@@ -777,6 +778,24 @@ test('after a failed first save on 0.0.x the built-in document is still the prev
   assert.equal(page.find('Restore previous'), undefined)
   await page.press('Publish')
   assert.deepEqual([shown(page.held()).previous, shown(page.held()).hasPrevious], [null, true])
+})
+
+test('on 0.0.x a failed save, then leaving the page and coming back, keeps the live document as previous', async t => {
+  const page = await mount(t, { core: '0.0.x', save: failFirst })
+  await page.press('Replace PDF')
+  await page.pick()
+  await page.press('Publish')
+  await page.press('Cancel')
+  await page.render(null)
+  await page.render('menu')
+  // The provider still shows new.pdf, which was never live.
+  assert.equal(shown(page.held()).current.name, 'new.pdf')
+  // Not compared as an element: printing one on failure exhausts the memory.
+  assert.equal(Boolean(page.find('Restore previous')), false)
+  await page.press('Replace PDF')
+  await page.pick('other.pdf')
+  await page.press('Publish')
+  assert.deepEqual(names(page), ['other.pdf', 'old.pdf'])
 })
 
 test('publishing with no loaded document asks first, and a refusal sends nothing', async t => {

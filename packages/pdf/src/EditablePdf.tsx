@@ -14,6 +14,11 @@ export interface EditablePdfProps {
   maxPages?: number
 }
 
+// core 0.0.x keeps showing a value whose save failed. The next save builds on the one before it.
+// Kept per content key and outside the component, because the provider goes on showing that value
+// while the component is away from the page.
+const unsavedByKey = new Map<string, { value: string; base: string | undefined }>()
+
 export function EditablePdf(props: EditablePdfProps) {
   // Keyed, so that a chosen file, a retry or a message never carries over to another document.
   return <PdfControls key={props.contentKey} {...props} />
@@ -36,15 +41,13 @@ function PdfControls({
   // Uploads take minutes: a save must build on the content of that moment, not of the click.
   const latest = useRef({ content, setContent })
   latest.current = { content, setContent }
-  // core 0.0.x keeps showing a value whose save failed. The next save builds on the one before it.
-  const unsaved = useRef<{ value: string; base: string | undefined }>()
 
   if (!isAdmin) return null
 
-  const held = () => latest.current.content[contentKey]?.value
   const stored = () => {
-    const raw = held()
-    return unsaved.current && raw === unsaved.current.value ? unsaved.current.base : raw
+    const raw = latest.current.content[contentKey]?.value
+    const unsaved = unsavedByKey.get(contentKey)
+    return unsaved && raw === unsaved.value ? unsaved.base : raw
   }
 
   // `onLate` is called when a save that was given up on lands after all.
@@ -54,18 +57,19 @@ function PdfControls({
     const next = change(state)
     if (next === state) throw new Error('there is nothing to go back to. Reload the page')
     const value = JSON.stringify(next)
-    unsaved.current = { value, base: raw }
+    unsavedByKey.set(contentKey, { value, base: raw })
     const work = latest.current.setContent(contentKey, value, 'attribute').then(() => {
       // Runs for an answer that comes after the wait was given up, too.
-      if (unsaved.current?.value === value) unsaved.current = undefined
+      const unsaved = unsavedByKey.get(contentKey)
+      if (unsaved?.value === value) unsavedByKey.delete(contentKey)
       // An earlier save landed: the site holds it now, so the later unsaved one builds on it.
-      else if (unsaved.current) unsaved.current.base = value
+      else if (unsaved) unsaved.base = value
     })
     try {
       await saveState(work, onLate)
     } catch (cause) {
       // Nothing left unsaved: an earlier try of this same value landed meanwhile.
-      if (unsaved.current) throw cause
+      if (unsavedByKey.has(contentKey)) throw cause
     }
   }
 
