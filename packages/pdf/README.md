@@ -224,9 +224,9 @@ With plain CSS, for `classNames={{ button: 'pdf-button', secondaryButton: 'pdf-b
 .pdf-error { padding: 4px 10px; border-radius: 6px; background: #fef2f2; color: #991b1b; }
 ```
 
-These stay fixed whatever the classes say: the flex row of buttons on the page, the dialog's size, centring, scrolling and left-aligned text, the margin and wrapping of messages, the pointer and dimming of the buttons, and the layout of the dialog's title, file input, preview (with its page borders) and progress bar.
+These stay fixed whatever the classes say: the flex row of buttons on the page, the dialog's width, height limit, centring, scrolling and left-aligned text (a `max-width` class can still make it narrower), the margin and wrapping of messages, the pointer and dimming of the buttons, and the layout of the dialog's title, file input, preview (with its page borders) and progress bar.
 
-A disabled button is dimmed and has `aria-disabled="true"`, so `[aria-disabled="true"]` can add to that. Keyboard focus shows the browser's ring unless your CSS removes it. The file input, preview and progress bar have no part of their own: reach them from your `dialog` class, as `.pdf-dialog progress` does above. The default message beside the buttons has a white background, so give your `error` class one if the page behind is dark.
+A disabled button is dimmed and has `aria-disabled="true"`, so `[aria-disabled="true"]` can add to that. Keyboard focus shows the browser's ring unless your CSS removes it. The file input, preview and progress bar have no part of their own: reach them from your `dialog` class, as `.pdf-dialog progress` does above. The default message beside the buttons has a white background, so give your `error` class one if the page behind is dark. If your `dialog` class is dark, also give `error` a class with readable colours.
 
 ## Reference
 
