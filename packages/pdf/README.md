@@ -17,12 +17,16 @@ pdf.js is not part of this package or your bundle. Your site serves it, and it i
 These commands copy the files into `public/pdfjs` without installing `pdfjs-dist` (which asks for a newer Node.js than old sites run):
 
 ```sh
-npm pack pdfjs-dist@6.5.438
-tar -xzf pdfjs-dist-6.5.438.tgz
-mkdir -p public/pdfjs
-cp package/legacy/build/pdf.min.mjs package/legacy/build/pdf.worker.min.mjs public/pdfjs/
-cp -r package/cmaps package/standard_fonts package/wasm package/iccs public/pdfjs/
-rm -rf package pdfjs-dist-6.5.438.tgz
+(
+  set -e
+  tmp=$(mktemp -d) # everything is unpacked here, and only this folder is removed
+  trap 'rm -rf "$tmp"' EXIT
+  npm pack pdfjs-dist@6.5.438 --pack-destination "$tmp"
+  (cd "$tmp" && tar -xzf pdfjs-dist-6.5.438.tgz) # tar reads "C:/..." as a remote host
+  mkdir -p public/pdfjs
+  cp "$tmp"/package/legacy/build/pdf.min.mjs "$tmp"/package/legacy/build/pdf.worker.min.mjs public/pdfjs/
+  cp -r "$tmp"/package/cmaps "$tmp"/package/standard_fonts "$tmp"/package/wasm "$tmp"/package/iccs public/pdfjs/
+)
 ```
 
 | Copy | Needed for |
@@ -34,7 +38,9 @@ rm -rf package pdfjs-dist-6.5.438.tgz
 | `wasm/` | JPEG 2000 and JBIG2 images, colour conversion |
 | `iccs/` | CMYK colour |
 
-Without `cmaps/` and `standard_fonts/`, text can be missing from the page images. The server must send `.mjs` files as JavaScript, and `pdfjsPath` must be on the same origin as the page: the worker is started from it directly.
+Without `cmaps/` and `standard_fonts/`, text can be missing from the page images. The server must send `.mjs` files as JavaScript, and `pdfjsPath` must be on the same origin as the page.
+
+The worker is started through a small script made in the browser, which reports damaged files. A site with a Content Security Policy must allow `blob:` in `worker-src`.
 
 ### 2. Add the button and show the pages
 
@@ -79,7 +85,21 @@ export default function Menu() {
 
 `uploadFile` must resolve with a root-relative (`/...`) or `https:` address and should stop when `signal` aborts.
 
-The document is saved as one content entry of type `attribute`, through the provider's `setContent`. On `@editable-ui/core` 0.0.x the provider saves through its `adapter` prop, so it must have one.
+The document is saved as one content entry of type `attribute`, through the provider's `setContent`. On `@editable-ui/core` 0.0.x the provider saves through its `adapter` prop, so it must have one. It also loads the content through it, for visitors too.
+
+Current core loads content in the browser for admins only. Visitors get what you pass as `initialContent`; without it they always see `builtIn`. Read it on the server with your content adapter's `getAll()`, for admins as well:
+
+```tsx
+// pages/menu.tsx
+export async function getServerSideProps() {
+  return { props: { content: await contentAdapter.getAll() } } // your adapter
+}
+
+// pages/_app.tsx
+<EditableProvider isAdmin={isAdmin} initialContent={pageProps.content}>
+```
+
+A publish then shows on the next request. With `getStaticProps` it shows only after the page is rebuilt or revalidated.
 
 ### 3. Add an upload route
 
@@ -95,6 +115,7 @@ import type { NextApiRequest, NextApiResponse } from 'next'
 export const config = { api: { bodyParser: false } }
 
 const MAX_BYTES = 25 * 1024 * 1024 // not below the component's maxBytes
+const MAX_SECONDS = 120 // longest one upload may take
 const UPLOAD_DIR = process.env.UPLOAD_DIR ?? './uploads'
 
 // Each accepted type, with a check of what the file really holds.
@@ -118,14 +139,25 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   const kind = KINDS[req.headers['content-type'] ?? '']
   if (!kind) return res.status(415).json({ error: 'Only PDF, WebP and JPEG files' })
 
+  // Answers without reading the rest of the body, and closes the connection.
+  const tooLarge = () => {
+    res.setHeader('Connection', 'close')
+    res.status(413).json({ error: 'File is too large' })
+  }
+  if (Number(req.headers['content-length']) > MAX_BYTES) return tooLarge()
+
   const chunks: Buffer[] = []
   let size = 0
-  for await (const chunk of req) {
-    size += chunk.length
-    // An oversized body is still read to its end, so the browser receives the answer.
-    if (size <= MAX_BYTES) chunks.push(chunk)
+  const deadline = setTimeout(() => req.destroy(new Error('The upload took too long')), MAX_SECONDS * 1000)
+  try {
+    for await (const chunk of req) {
+      size += chunk.length
+      if (size > MAX_BYTES) return tooLarge()
+      chunks.push(chunk)
+    }
+  } finally {
+    clearTimeout(deadline)
   }
-  if (size > MAX_BYTES) return res.status(413).json({ error: 'File is too large' })
   const file = Buffer.concat(chunks)
   if (!kind.matches(file)) return res.status(415).json({ error: 'The file does not match its type' })
 
@@ -135,6 +167,8 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   res.status(200).json({ url: `/uploads/${name}` })
 }
 ```
+
+Set the same limits in front of the route too, for example `client_max_body_size 25m;` and `client_body_timeout` in nginx.
 
 Serve `UPLOAD_DIR` at `/uploads` with your web server or a route, or store the files in object storage and return their `https:` address. `next start` does not serve files added to `public/` after the build.
 
@@ -158,12 +192,16 @@ Serve `UPLOAD_DIR` at `/uploads` with your web server or a route, or store the f
 
 ## Limits
 
-- A page that pdf.js reports it cannot draw stops the conversion. Some damage is not reported, such as a compressed stream that cannot be read, so look through the preview before publishing.
+- A page that pdf.js cannot draw, or a compressed stream that it cannot read, stops the conversion. Other damage may go unnoticed, so look through the preview before publishing.
 - Page images are about 1400px wide, WebP, or JPEG where the browser cannot make WebP. Very tall pages are made smaller to fit the browser's canvas limit.
 - "Double pages" cuts every sheet wider than it is tall at its exact middle. A wide first sheet is read as the cover: right half first, left half last.
 - `maxPages` counts the pages of the PDF, so double pages can give up to twice as many images.
 - "Restore previous" goes one step back.
-- Files are sent three at a time. Files from a failed or cancelled publish, and versions older than the previous one, stay on the server.
-- If two admins publish at the same time, the last save wins.
+- Files are sent three at a time. After one fails, the others get 10 seconds to finish.
+- Files from a failed or cancelled publish, and versions older than the previous one, stay on the server. The exception: `@editable-ui/next` with a storage adapter that cleans up deletes unused page images that the adapter itself stored.
+- A save with no answer after 30 seconds, or one that fails, may or may not have reached the server. The message says so: reload the page to check.
+- The last save wins. An admin whose page was opened before another admin published replaces that publish, and "Restore previous" does not bring it back. Reload before publishing when several people edit.
+- The component cannot tell whether the content has loaded. When it holds no saved document it asks before publishing; an old `initialContent` is not noticed.
+- On `@editable-ui/core` 0.0.x the provider shows a value before it is saved. After a failed save the component writes back the document it had, which can undo a publish made elsewhere since the page was loaded.
 - Addresses that are not root-relative or `https:` are refused, including `http:`.
 - A host's request size limit applies to the upload route (Vercel functions accept about 4.5 MB).

@@ -1,6 +1,8 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
+const http = require('node:http')
 const { createRequire } = require('node:module')
+const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
 const { pathToFileURL } = require('node:url')
@@ -570,6 +572,68 @@ const failedSave = async (core, raw) => {
   const { saveState } = loadSource('publish')
   return saveState(core.write, core.read, raw, next).then(() => assert.fail('the save went through'), error => error)
 }
+
+// The README's route, run by a plain Node server, with small limits and an admin who is let in.
+async function uploadRoute(t) {
+  const readme = fs.readFileSync(path.join(root, 'packages/pdf/README.md'), 'utf8').replace(/\r/g, '')
+  let source = readme.split('```ts\n// pages/api/pdf-upload.ts\n')[1].split('\n```')[0]
+  for (const [from, to] of [
+    ['return false', 'return true'],
+    ['const MAX_BYTES = 25 * 1024 * 1024', 'const MAX_BYTES = 1000'],
+    ['const MAX_SECONDS = 120', 'const MAX_SECONDS = 0.3'],
+    ["process.env.UPLOAD_DIR ?? './uploads'", JSON.stringify(fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-upload-')))],
+  ]) {
+    assert.ok(source.includes(from), from)
+    source = source.replace(from, to)
+  }
+  const module = { exports: {} }
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true },
+  })
+  new Function('require', 'module', 'exports', outputText)(require, module, module.exports)
+  const server = http.createServer((req, res) => {
+    res.status = code => ((res.statusCode = code), res)
+    res.json = body => res.end(JSON.stringify(body))
+    module.exports.default(req, res).catch(() => res.destroy())
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  // Resolves with the status, or 'closed' when the server dropped the connection without one.
+  return (headers, chunks = [], finish = true) => new Promise(resolve => {
+    const request = http.request({
+      port: server.address().port,
+      host: '127.0.0.1',
+      method: 'POST',
+      headers: { 'content-type': 'application/pdf', ...headers },
+    }, response => {
+      resolve(response.statusCode)
+      request.destroy()
+    })
+    request.on('error', () => resolve('closed'))
+    request.flushHeaders()
+    chunks.forEach(chunk => request.write(chunk))
+    if (finish) request.end()
+  })
+}
+
+test("the README's upload route stores a file within its limits", async t => {
+  const send = await uploadRoute(t)
+  assert.equal(await send({}, ['%PDF-1.7']), 200)
+})
+
+test("the README's upload route refuses an oversized body without waiting for its end", async t => {
+  const send = await uploadRoute(t)
+  assert.equal(await send({ 'content-length': '1000000' }, [], false), 413)
+  assert.equal(await send({}, ['%PDF-' + 'x'.repeat(2000)], false), 413)
+})
+
+test("the README's upload route drops a body that never ends", async t => {
+  const send = await uploadRoute(t)
+  assert.equal(await send({}, ['%PDF-'], false), 'closed')
+})
 
 test('a failed save puts the stored value back when core 0.0.x already shows the new one', async () => {
   const core = fakeCore('0.0.x', saved(doc('a')), failFirst)

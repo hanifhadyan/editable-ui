@@ -70,7 +70,7 @@ export function parseState(value: unknown): PdfState | null {
   return { v: 1, current: now, previous: before, hasPrevious: before !== null || hasPrevious === true }
 }
 
-/** The published document in a saved value, or `null` when there is none to show. */
+/** A value that is not valid gives `null`, like an absent one, and never throws. */
 export function parsePdfDocument(value: unknown): PdfDocument | null {
   return parseState(value)?.current ?? null
 }
