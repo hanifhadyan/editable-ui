@@ -1,7 +1,10 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
+const { createRequire } = require('node:module')
 const path = require('node:path')
 const test = require('node:test')
+const { pathToFileURL } = require('node:url')
+const zlib = require('node:zlib')
 const ts = require('typescript')
 
 const root = path.join(__dirname, '..')
@@ -392,6 +395,76 @@ test('a page pdf.js only half drew stops the conversion, although its render suc
   assert.equal(fake.log.rendered.length, 2)
   assert.equal(fake.log.terminated, 1)
 })
+
+// A one-page PDF whose drawing is the given compressed stream.
+function onePagePdf(stream) {
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Contents 4 0 R >>',
+  ]
+  const parts = [Buffer.from('%PDF-1.7\n')]
+  const offsets = []
+  const size = () => parts.reduce((total, part) => total + part.length, 0)
+  const object = (number, ...body) => {
+    offsets.push(size())
+    parts.push(Buffer.from(`${number} 0 obj\n`), ...body.map(piece => Buffer.from(piece)), Buffer.from('\nendobj\n'))
+  }
+  objects.forEach((body, index) => object(index + 1, body))
+  object(4, `<< /Length ${stream.length} /Filter /FlateDecode >>\nstream\n`, stream, '\nendstream')
+  const table = offsets.map(offset => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')
+  parts.push(Buffer.from(`xref\n0 5\n0000000000 65535 f \n${table}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n${size()}\n%%EOF\n`))
+  return Buffer.concat(parts)
+}
+
+// The pinned pdf.js itself, with its worker on a channel in this process in place of a browser thread.
+async function realConvert(t, data) {
+  const legacy = path.join(root, 'packages/pdf/node_modules/pdfjs-dist/legacy/build')
+  const pdfjs = await import(pathToFileURL(path.join(legacy, 'pdf.mjs')))
+  const { WorkerMessageHandler } = await import(pathToFileURL(path.join(legacy, 'pdf.worker.mjs')))
+  const { createCanvas } = createRequire(fs.realpathSync(path.join(legacy, 'pdf.mjs')))('@napi-rs/canvas')
+  const { info, warn } = console
+  t.after(() => Object.assign(console, { info, warn }))
+  const { convertPdf, workerScript } = loadSource('convert')
+  return convertPdf({
+    file: pdfFile('menu.pdf', data),
+    maxBytes: 1e6,
+    maxPages: 10,
+    signal: new AbortController().signal,
+    onProgress: () => {},
+    load: async () => ({ pdfjs, base: 'https://site.example/pdfjs/' }),
+    createCanvas: () => Object.assign(createCanvas(1, 1), { toBlob: (done, type) => done(new Blob(['x'], { type })) }),
+    createWorker: url => {
+      const { port1, port2 } = new MessageChannel()
+      Object.assign(console, { info() {}, warn() {} })
+      // The first line of the script imports pdf.js, which the lines here do for this process.
+      const [imports, ...patch] = workerScript(url).split('\n')
+      assert.equal(imports, `import ${JSON.stringify(url)}`)
+      new Function('self', patch.join('\n'))(port2)
+      WorkerMessageHandler.initializeFromPort(port2)
+      return Object.assign(port1, { terminate: () => [port1, port2].forEach(port => port.close()) })
+    },
+  })
+}
+
+const drawing = zlib.deflateSync('0 0 50 50 re f\n'.repeat(200))
+
+test('the pinned pdf.js converts an intact page, also with bytes left after its stream', async t => {
+  for (const stream of [drawing, Buffer.concat([drawing, Buffer.from('\r\n')])]) {
+    assert.equal((await realConvert(t, onePagePdf(stream))).pages.length, 1)
+  }
+})
+
+for (const [damage, stream] of Object.entries({
+  'header': Buffer.concat([Buffer.alloc(2), drawing.subarray(2)]),
+  'body': Buffer.concat([drawing.subarray(0, 2), Buffer.alloc(drawing.length - 2, 0xff)]),
+  'second half': drawing.subarray(0, drawing.length / 2),
+})) {
+  test(`a page whose compressed stream has a damaged ${damage} is refused by the pinned pdf.js`, async t => {
+    t.mock.method(console, 'error', () => {})
+    await assert.rejects(realConvert(t, onePagePdf(stream)), /Page 1 could not be rendered/)
+  })
+}
 
 test('a pdf.js worker that does not load is an error, not an endless wait', async () => {
   const fake = fakePdf([tall], { lostWorker: true })

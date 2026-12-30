@@ -6,6 +6,33 @@ const PAGE_WIDTH = 1400
 const MAX_CANVAS_AREA = 16_000_000
 const QUALITY = 0.85
 
+/**
+ * pdf.js draws what it can of a compressed stream it cannot read, a blank page even, and only logs
+ * it. Its worker is started through this script, which passes that on.
+ */
+export const workerScript = (url: string) => `import ${JSON.stringify(url)}
+const unreadable = /^(Info: .* in flate stream|Warning: Invalid stream:)/
+for (const level of ['info', 'warn']) {
+  const log = console[level].bind(console)
+  console[level] = (...args) => {
+    if (unreadable.test(args[0])) self.postMessage({ unreadableStream: true })
+    // Info is on only to hear about streams; printed, the rest of it would flood the console.
+    if (level === 'warn') log(...args)
+  }
+}`
+
+function startWorker(url: string): Worker {
+  const script = URL.createObjectURL(new Blob([workerScript(url)], { type: 'text/javascript' }))
+  const worker = new Worker(script, { type: 'module' })
+  // The script's address has to last while the worker starts, so it goes with the worker.
+  const terminate = worker.terminate.bind(worker)
+  worker.terminate = () => {
+    terminate()
+    URL.revokeObjectURL(script)
+  }
+  return worker
+}
+
 export interface LoadedPdfjs {
   pdfjs: typeof PdfJs
   /** Absolute address of the folder the site serves pdf.js from, ending in `/`. */
@@ -54,7 +81,7 @@ export async function convertPdf({
   onProgress,
   load,
   createCanvas = () => document.createElement('canvas'),
-  createWorker = url => new Worker(url, { type: 'module' }),
+  createWorker = startWorker,
 }: ConvertOptions): Promise<{ doublePages: boolean; pages: PageImage[] }> {
   if (file.size > maxBytes) {
     throw new Error(`This file is ${megabytes(file.size)}. The limit is ${megabytes(maxBytes)}.`)
@@ -76,12 +103,13 @@ export async function convertPdf({
   // Handled wherever it is raced; this keeps a late error from being reported as unhandled.
   workerLost.catch(() => {})
   port.addEventListener('message', ({ data }: MessageEvent) => {
-    if (data?.stream && data.reason) cutShort = true
+    if (data?.unreadableStream || (data?.stream && data.reason)) cutShort = true
   })
   const guard = <T>(work: Promise<T>) => Promise.race([work, workerLost])
 
   const task = pdfjs.getDocument({
-    worker: new pdfjs.PDFWorker({ port: port as never }),
+    // 5 is VerbosityLevel.INFOS, the level a damaged stream is logged at.
+    worker: new pdfjs.PDFWorker({ port: port as never, verbosity: 5 }),
     data,
     cMapUrl: `${base}cmaps/`,
     standardFontDataUrl: `${base}standard_fonts/`,
