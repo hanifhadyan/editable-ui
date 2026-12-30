@@ -93,7 +93,8 @@ Current core loads content in the browser for admins only. Visitors get what you
 // pages/menu.tsx
 export async function getServerSideProps() {
   const entry = await contentAdapter.get('menu.document') // your adapter
-  return { props: { content: entry ? { 'menu.document': entry } : {} } }
+  // Props must be plain JSON, and some adapters give `updatedAt` as a Date.
+  return { props: { content: entry ? { 'menu.document': { ...entry, updatedAt: String(entry.updatedAt) } } : {} } }
 }
 
 // pages/_app.tsx
